@@ -90,7 +90,12 @@ function evaluateRecordPq(record: AttestationRecord): PqLayerCheck | null {
   if (!block && !record.pqSignature) return null;
   const keyFingerprintMatches = !!block && pqFingerprint(block.publicKey) === block.fingerprint;
   let signatureValid = false;
-  if (block && record.pqSignature) {
+  // A block whose stated fingerprint is not the hash of its own key is
+  // inconsistent with itself. Anything matching PQ keys by fingerprint (a
+  // site credential's pqFingerprint, a desk's list) would be comparing
+  // against a label the key does not carry, so the layer is not counted as
+  // verified even when the signature checks under the embedded key.
+  if (block && keyFingerprintMatches && record.pqSignature) {
     try {
       signatureValid = pqVerify(block.publicKey, payloadBytes(record), base64ToBytes(record.pqSignature));
     } catch {
@@ -102,7 +107,8 @@ function evaluateRecordPq(record: AttestationRecord): PqLayerCheck | null {
     keyCommitted: !!block,
     keyFingerprintMatches,
     signatureValid,
-    custody: PQ_CUSTODY,
+    // The custody the signed block commits, not an assumption about it.
+    custody: block?.custody ?? PQ_CUSTODY,
   };
 }
 

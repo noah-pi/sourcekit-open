@@ -24,6 +24,8 @@ import {
   runBurnScheduler,
   shouldBurn,
   BURN_FINALITY_WORDING,
+  BURN_FINALITY_WORDING_LEGACY,
+  burnFinalityWording,
   type DisclosureItemState,
   type DisclosureStore,
 } from './disclosure-burn.mts';
@@ -177,8 +179,8 @@ section('burn → openSubset fails honestly; the burn is an action');
   let openErr = '';
   try { openForItem(burned, 'short'); } catch (e) { openErr = (e as Error).message; }
   check('openSubset after burn fails honestly (burned)',
-    openErr.startsWith('burned:') && openErr.includes(BURN_FINALITY_WORDING), openErr);
-  check('the locked finality wording rides the error', burnedOpenError(burned).message.includes(BURN_FINALITY_WORDING));
+    openErr.startsWith('burned:') && openErr.includes(burnFinalityWording(burned)), openErr);
+  check('the locked finality wording rides the error', burnedOpenError(burned).message.includes(burnFinalityWording(burned)));
 
   // A second scheduler run: already-burned items are not re-burned, and no
   // second event is written.
@@ -188,12 +190,16 @@ section('burn → openSubset fails honestly; the burn is an action');
   let doubleBurn = '';
   try { applyBurn(burned, new Date()); } catch (e) { doubleBurn = (e as Error).message; }
   check('applyBurn on a burned item says already-burned', doubleBurn.includes('already burned'));
-  // The locked wording names what burn destroys (the proof material) rather
-  // than claiming the facts are erased.
-  check('the locked wording names proof-material destruction, not fact erasure',
-    BURN_FINALITY_WORDING ===
-      'After burn, withheld details can never be cryptographically disclosed again — the proof material is destroyed. What the record itself already shows remains visible.',
+  // The locked wording names what burn destroys (the per-exhibit disclosure
+  // key) rather than claiming the facts are erased, and states the backup limit.
+  check('the locked wording names key deletion, not fact erasure, with the backup limit',
+    /deletes this exhibit’s disclosure key/.test(BURN_FINALITY_WORDING)
+      && /stay readable in your vault/.test(BURN_FINALITY_WORDING)
+      && /backup/.test(BURN_FINALITY_WORDING),
     BURN_FINALITY_WORDING);
+  // This lab store has no per-exhibit keys, so its items carry the legacy
+  // wording, which must not claim a key was deleted.
+  check('a store without per-exhibit keys gets the legacy wording', burnFinalityWording(burned) === BURN_FINALITY_WORDING_LEGACY, burnFinalityWording(burned));
 }
 
 // ---------------------------------------------------------------------------

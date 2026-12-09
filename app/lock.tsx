@@ -20,6 +20,8 @@ import {
   recordFailure,
   resetLockout,
   lockedSecondsRemaining,
+  lockDeadlineFromNow,
+  FREE_FAILURES,
 } from '../src/lib/pinLockout';
 
 const KEYS = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '', '0', 'del'];
@@ -67,7 +69,7 @@ export default function LockScreen() {
     if (settings.biometricsEnabled) tryBiometrics();
     // Restore a lockout that was in progress when the app was last closed.
     getLockoutState().then((s) => {
-      if (s.untilMs > Date.now()) setLockUntilMs(s.untilMs);
+      if (s.remainingMs > 0) setLockUntilMs(lockDeadlineFromNow(s.remainingMs));
     });
   }, []);
 
@@ -101,6 +103,15 @@ export default function LockScreen() {
     setPin(next);
     if (next.length === 6) {
       setChecking(true);
+      // The stored lock is authoritative, not just this screen's countdown:
+      // a PIN typed before the restored state arrived is not checked.
+      const held = await getLockoutState();
+      if (held.remainingMs > 0) {
+        setChecking(false);
+        setLockUntilMs(lockDeadlineFromNow(held.remainingMs));
+        setPin('');
+        return;
+      }
       const ok = await verifyPasscode(next);
       setChecking(false);
       if (ok) {
@@ -111,10 +122,10 @@ export default function LockScreen() {
         Vibration.vibrate([0, 60, 80, 60]);
         const { attempts, lockedForMs } = await recordFailure();
         if (lockedForMs > 0) {
-          setLockUntilMs(Date.now() + lockedForMs);
+          setLockUntilMs(lockDeadlineFromNow(lockedForMs));
           setError(null); // countdown line below takes over
         } else {
-          const triesLeft = 5 - attempts;
+          const triesLeft = FREE_FAILURES + 1 - attempts;
           setError(`Incorrect passcode · ${triesLeft} ${triesLeft === 1 ? 'try' : 'tries'} before lockout`);
         }
         setPin('');

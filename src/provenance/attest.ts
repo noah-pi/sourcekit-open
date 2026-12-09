@@ -51,7 +51,7 @@ import { C2PA_UUID_BYTES, embedUuidStore, stripC2paFromBmff, extractC2paStoreBmf
 import { embedCaBx, iendOffset, stripCaBx } from '../../archive/handrolled-verifier/png';
 import { signRecord, sha256Hex, payloadBytes } from '../lib/sign';
 import { enclaveSealBioHold, enclaveSealBioRelease } from '../lib/enclave';
-import { pqClaimSigner, pqPublicBlock, type PqCaptureKey } from '../lib/pq';
+import { pqBlockFor, pqSignRecordOrDrop, withPqSignature, type PqSigner } from '../lib/pqSigner';
 import { getDeviceCertChain, type DeviceSigner } from '../lib/deviceKey';
 import { digestCaptureEvidence } from '../lib/evidenceDigest';
 import { buildSelfSignedCert } from '../lib/cert';
@@ -376,6 +376,18 @@ function appVersion(): string {
 }
 
 /**
+ * The record's ML-DSA signature, made before the classical one. On failure
+ * the committed pqKey is removed and the capture seals classical-only, with
+ * the reason in the diagnostics log: a committed key with no signature
+ * would read as a stripped layer to every verifier.
+ */
+async function pqPreSign(record: AttestationRecord, pq: PqSigner | null | undefined): Promise<string | null> {
+  return pqSignRecordOrDrop(record, pq, (reason) => {
+    logDiagnostic({ t: Date.now(), kind: 'seal', outcome: 'info', message: `post-quantum signature not produced; sealed classical-only: ${reason}` });
+  });
+}
+
+/**
  * 0.16.0 C5 (photo path): the ≤512px claim thumbnail. Same recipe the
  * vault grid uses — ImageManipulator from the still-on-disk draft, lossy
  * JPEG. A failure omits the assertion (logged) — never a failed seal.
@@ -492,8 +504,9 @@ export async function attestPhoto(params: {  photoUri: string;
   exif?: Record<string, number | string> | null;
   /** Cached Bitcoin tip (src/lib/beacon.ts) — signed time lower bound (0.10.0). */
   beacon?: BeaconCommitment | null;
-  /** PQ record-signature layer — software key; hedges P-256 cryptanalysis only. */
-  pq?: PqCaptureKey | null;
+  /** PQ record-signature layer: the device key (Secure Enclave or software, per
+      its custody) or an assignment's own key. Hedges P-256 cryptanalysis only. */
+  pq?: PqSigner | null;
   /**
    * Face check outcome (0.11.1) — the boolean result of the OS biometric
    * check run at capture start when the toggle was on; null/absent when no
@@ -567,7 +580,9 @@ export async function attestPhoto(params: {  photoUri: string;
   if (params.key.biometricBound) record.biometricBound = true;
   // The PQ public key is committed INSIDE the signed payload —
   // the binding that makes the dual signature meaningful (src/lib/pq.ts).
-  record.pqKey = params.pq ? pqPublicBlock(params.pq.publicKey, params.pq.enrolledAt) : null;
+  // The block carries the signer's real custody ('secure-enclave' or
+  // 'software'), committed under both signatures.
+  record.pqKey = params.pq ? pqBlockFor(params.pq) : null;
   // 0.19.0: record-only PQ by design — the COSE claim carries no verifyPq
   // entry; this declaration (inside the signed payload) tells the verifier.
   record.pqScope = 'record';
@@ -729,6 +744,9 @@ export async function attestPhoto(params: {  photoUri: string;
   // enclave signs must be EXACTLY this record's canonical bytes — a runtime
   // hook swapping payloads between the scan and the sign would otherwise
   // mint a signature over something the one scan never covered.
+  // ML-DSA first, over the final payload: a PQ failure drops the committed
+  // pqKey here, before the held-bio guard snapshots the payload below.
+  const pqSignature = await pqPreSign(record, params.pq);
   const recordSignPayload = bioHoldActive && params.key.signPayload
     ? (() => {
         const expected = payloadBytes(record);
@@ -743,7 +761,7 @@ export async function attestPhoto(params: {  photoUri: string;
     : params.key.signPayload;
   let signedRecord: AttestationRecord;
   try {
-    signedRecord = await signRecord(record, params.key.signDigest, recordSignPayload, params.pq);
+    signedRecord = withPqSignature(await signRecord(record, params.key.signDigest, recordSignPayload), pqSignature);
   } catch (e) {
     // The guard refused (or the enclave threw) before the arm ran — the
     // vaulted scan still gets released, never left to the TTL.
@@ -829,7 +847,7 @@ function identityAssertionFor(chain: Uint8Array[], record: AttestationRecord): {
   return { org: record.orgCredential.issuer ?? 'organization', role: 'organization' };
 }
 
-async function embedC2paInJpeg(stripped: Uint8Array, signedRecord: AttestationRecord, key: DeviceSigner, certChainOverride?: Uint8Array[], exif?: Record<string, number | string> | null, pq?: PqCaptureKey | null, customAssertions?: { label: string; data: unknown }[] | null, standard?: StandardAssertions | null): Promise<Uint8Array> {
+async function embedC2paInJpeg(stripped: Uint8Array, signedRecord: AttestationRecord, key: DeviceSigner, certChainOverride?: Uint8Array[], exif?: Record<string, number | string> | null, _pq?: PqSigner | null, customAssertions?: { label: string; data: unknown }[] | null, standard?: StandardAssertions | null): Promise<Uint8Array> {
   const chain = certChainOverride ?? (await getDeviceCertChain()).chain;
   const instanceId = 'xmp:iid:' + bytesToHex(p256.utils.randomPrivateKey().subarray(0, 16));
   const insertOffset = 2; // C2PA convention: APP11 immediately after SOI
@@ -845,7 +863,7 @@ async function embedC2paInJpeg(stripped: Uint8Array, signedRecord: AttestationRe
       telemetry: signedRecord as unknown as Record<string, unknown>,
       signDigest: key.signDigest,
       signPayload: key.signPayload,
-      pq: pq ? pqClaimSigner(pq) : null,
+      pq: null, // claim-layer PQ retired in 0.19.0; the record carries it (pqScope 'record')
       certChain: chain,
       cleanFileSha256: cleanSha,
       fetchTimestamp: fetchTimestampTokensBounded,
@@ -885,7 +903,7 @@ async function embedC2paInJpeg(stripped: Uint8Array, signedRecord: AttestationRe
  * bytes before IEND are identical in clean and signed files, so that offset is
  * where the caBX chunk lands.
  */
-async function embedC2paInPng(stripped: Uint8Array, signedRecord: AttestationRecord, key: DeviceSigner, certChainOverride?: Uint8Array[], pq?: PqCaptureKey | null): Promise<Uint8Array> {
+async function embedC2paInPng(stripped: Uint8Array, signedRecord: AttestationRecord, key: DeviceSigner, certChainOverride?: Uint8Array[], _pq?: PqSigner | null): Promise<Uint8Array> {
   const chain = certChainOverride ?? (await getDeviceCertChain()).chain;
   const instanceId = 'xmp:iid:' + bytesToHex(p256.utils.randomPrivateKey().subarray(0, 16));
   const insertOffset = iendOffset(stripped);
@@ -902,7 +920,7 @@ async function embedC2paInPng(stripped: Uint8Array, signedRecord: AttestationRec
       telemetry: signedRecord as unknown as Record<string, unknown>,
       signDigest: key.signDigest,
       signPayload: key.signPayload,
-      pq: pq ? pqClaimSigner(pq) : null,
+      pq: null, // claim-layer PQ retired in 0.19.0; the record carries it (pqScope 'record')
       certChain: chain,
       cleanFileSha256: cleanSha,
       fetchTimestamp: fetchTimestampTokensBounded,
@@ -936,8 +954,9 @@ export async function attestPng(params: {
   key: DeviceSigner;
   capturedAt?: string;
   certChainOverride?: Uint8Array[];
-  /** PQ record-signature layer — software key; hedges P-256 cryptanalysis only. */
-  pq?: PqCaptureKey | null;
+  /** PQ record-signature layer: the device key (Secure Enclave or software, per
+      its custody) or an assignment's own key. Hedges P-256 cryptanalysis only. */
+  pq?: PqSigner | null;
 }): Promise<{ signedPngBytes: Uint8Array; record: AttestationRecord }> {
   const stripped = stripCaBx(params.pngBytes); // re-attesting signs clean bytes only
   // The seal covers the delivered media. The sidecars beside it are bound
@@ -962,7 +981,9 @@ export async function attestPng(params: {
   });
   record.orgCredential = params.certChainOverride ? null : await orgCredentialForRecord();
   if (params.key.biometricBound) record.biometricBound = true;
-  record.pqKey = params.pq ? pqPublicBlock(params.pq.publicKey, params.pq.enrolledAt) : null;
+  // The block carries the signer's real custody ('secure-enclave' or
+  // 'software'), committed under both signatures.
+  record.pqKey = params.pq ? pqBlockFor(params.pq) : null;
   // 0.19.0: record-only PQ by design — the COSE claim carries no verifyPq
   // entry; this declaration (inside the signed payload) tells the verifier.
   record.pqScope = 'record';
@@ -978,6 +999,9 @@ export async function attestPng(params: {
       logDiagnostic({ t: Date.now(), kind: 'photo', outcome: 'info', message: 'SDK signing skipped — biometric key, but the held-context ceremony is unavailable on this native build; hand-rolled path used (its own prompt) (png)' });
     }
   }
+  // ML-DSA first, over the final payload: a PQ failure drops the committed
+  // pqKey here, before the held-bio guard snapshots the payload below.
+  const pqSignature = await pqPreSign(record, params.pq);
   const recordSignPayload = bioHoldActive && params.key.signPayload
     ? (() => {
         const expected = payloadBytes(record);
@@ -992,7 +1016,7 @@ export async function attestPng(params: {
     : params.key.signPayload;
   let signedRecord: AttestationRecord;
   try {
-    signedRecord = await signRecord(record, params.key.signDigest, recordSignPayload, params.pq);
+    signedRecord = withPqSignature(await signRecord(record, params.key.signDigest, recordSignPayload), pqSignature);
   } catch (e) {
     if (bioHoldActive) enclaveSealBioRelease();
     throw e;
@@ -1313,7 +1337,7 @@ async function embedC2paInBmff(
   mime: string,
   transcript: TranscriptAssertion | null = null,
   certChainOverride?: Uint8Array[],
-  pq?: PqCaptureKey | null,
+  _pq?: PqSigner | null,
   /** TSA token source — defaults to the live network fetchers; overridable
       so the lab can pin a deterministic token layout. */
   fetchTimestamp: C2paManifestParams['fetchTimestamp'] = fetchTimestampTokensBounded,
@@ -1337,7 +1361,7 @@ async function embedC2paInBmff(
     telemetry: signedRecord as unknown as Record<string, unknown>,
     signDigest: key.signDigest,
     signPayload: key.signPayload,
-    pq: pq ? pqClaimSigner(pq) : null,
+    pq: null, // claim-layer PQ retired in 0.19.0; the record carries it (pqScope 'record')
     certChain: chain,
     cleanFileSha256: cleanSha, // unused by the BMFF builder — the v2 hash replaces it
     fetchTimestamp,
@@ -1392,8 +1416,9 @@ export async function attestVideo(params: {
   integritySignals?: DeviceIntegritySignals | null;
   /** Cached Bitcoin tip (src/lib/beacon.ts) — signed time lower bound (0.10.0). */
   beacon?: BeaconCommitment | null;
-  /** PQ record-signature layer — software key; hedges P-256 cryptanalysis only. */
-  pq?: PqCaptureKey | null;
+  /** PQ record-signature layer: the device key (Secure Enclave or software, per
+      its custody) or an assignment's own key. Hedges P-256 cryptanalysis only. */
+  pq?: PqSigner | null;
   /** Face check outcome (0.11.1) — boolean only, never biometrics; null when no check was requested (always since 0.22.0 — the capture-time check was removed). */
   biometricGatePassed?: boolean | null;
   /** TSA token source override (default: live network fetchers). Lab seam for deterministic manifests. */
@@ -1457,7 +1482,9 @@ export async function attestVideo(params: {
   record.beacon = params.beacon ?? null; // cached tip only; never fetched at seal
   record.orgCredential = params.certChainOverride ? null : await orgCredentialForRecord();
   if (params.key.biometricBound) record.biometricBound = true;
-  record.pqKey = params.pq ? pqPublicBlock(params.pq.publicKey, params.pq.enrolledAt) : null;
+  // The block carries the signer's real custody ('secure-enclave' or
+  // 'software'), committed under both signatures.
+  record.pqKey = params.pq ? pqBlockFor(params.pq) : null;
   // 0.19.0: record-only PQ by design — the COSE claim carries no verifyPq
   // entry; this declaration (inside the signed payload) tells the verifier.
   record.pqScope = 'record';
@@ -1492,6 +1519,9 @@ export async function attestVideo(params: {
       logDiagnostic({ t: Date.now(), kind: 'video', outcome: 'info', message: 'SDK signing skipped — biometric key, but the held-context ceremony is unavailable on this native build; hand-rolled path used (its own prompt) (video)' });
     }
   }
+  // ML-DSA first, over the final payload: a PQ failure drops the committed
+  // pqKey here, before the held-bio guard snapshots the payload below.
+  const pqSignature = await pqPreSign(record, params.pq);
   const recordSignPayload = bioHoldActive && params.key.signPayload
     ? (() => {
         const expected = payloadBytes(record);
@@ -1506,7 +1536,7 @@ export async function attestVideo(params: {
     : params.key.signPayload;
   let signedRecord: AttestationRecord;
   try {
-    signedRecord = await signRecord(record, params.key.signDigest, recordSignPayload, params.pq);
+    signedRecord = withPqSignature(await signRecord(record, params.key.signDigest, recordSignPayload), pqSignature);
   } catch (e) {
     if (bioHoldActive) enclaveSealBioRelease();
     throw e;
@@ -1616,8 +1646,9 @@ export async function attestAudio(params: {
   integritySignals?: DeviceIntegritySignals | null;
   /** Cached Bitcoin tip (src/lib/beacon.ts) — signed time lower bound (0.10.0). */
   beacon?: BeaconCommitment | null;
-  /** PQ record-signature layer — software key; hedges P-256 cryptanalysis only. */
-  pq?: PqCaptureKey | null;
+  /** PQ record-signature layer: the device key (Secure Enclave or software, per
+      its custody) or an assignment's own key. Hedges P-256 cryptanalysis only. */
+  pq?: PqSigner | null;
   /** Face check outcome (0.11.1) — boolean only, never biometrics; null when no check was requested (always since 0.22.0 — the capture-time check was removed). */
   biometricGatePassed?: boolean | null;
   /** Raw sensor JSONL (WS2 Phase 2 §3) — committed as com.verify.poseTrace when present. */
@@ -1663,7 +1694,9 @@ export async function attestAudio(params: {
   record.beacon = params.beacon ?? null; // cached tip only; never fetched at seal
   record.orgCredential = params.certChainOverride ? null : await orgCredentialForRecord();
   if (params.key.biometricBound) record.biometricBound = true;
-  record.pqKey = params.pq ? pqPublicBlock(params.pq.publicKey, params.pq.enrolledAt) : null;
+  // The block carries the signer's real custody ('secure-enclave' or
+  // 'software'), committed under both signatures.
+  record.pqKey = params.pq ? pqBlockFor(params.pq) : null;
   // 0.19.0: record-only PQ by design — the COSE claim carries no verifyPq
   // entry; this declaration (inside the signed payload) tells the verifier.
   record.pqScope = 'record';
@@ -1689,7 +1722,8 @@ export async function attestAudio(params: {
     sensorLogText: params.sensorLogText ?? null,
     evidenceEnabled: params.evidenceEnabled ?? null,
   });
-  const signedRecord = await signRecord(record, params.key.signDigest, params.key.signPayload, params.pq);
+  const pqSignature = await pqPreSign(record, params.pq);
+  const signedRecord = withPqSignature(await signRecord(record, params.key.signDigest, params.key.signPayload), pqSignature);
 
   let signedAudioBytes: Uint8Array | undefined;
   try {

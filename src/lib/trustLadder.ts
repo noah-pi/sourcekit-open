@@ -9,8 +9,8 @@
  *
  * the old rungs 2+3 ("known key" / "org-vouched") merged
  * into ONE rung. Identity is not knowable from the file at all unless an
- * organization outside the file vouches for the key — a roster entry or a
- * trust-list accession IS the identification, and a self-asserted org root
+ * organization outside the file vouches for the key — a trust-list
+ * accession IS the identification, and a self-asserted org root
  * names an organization without identifying anyone. Two rungs pretended at
  * a distinction that does not exist.
  *
@@ -44,11 +44,9 @@
  *   recognized issuer on the trust list reaches the rung with exactly
  *   that evidence named — no hardware claim we cannot make.
  * - Rung 4 (signer identified) is earned only by vouching OUTSIDE the
- *   file — a signed newsroom roster (with timing evaluated) or a curated
- *   trust list. A self-asserted org root names an organization without
- *   vouching for it: unreached with the out-of-band caveat attached.
- *   Roster timing red flags (signed after revocation / before membership
- *   began) are the rung's one failure.
+ *   file — a curated trust list. A self-asserted org root names an
+ *   organization without vouching for it: unreached with the out-of-band
+ *   caveat attached.
  * - The ladder never renders for files with no manifest (absence is
  *   neutral and gets its own card) — projectTrustLadder returns null.
  */
@@ -130,11 +128,6 @@ export interface TrustLadder {
   anyFailed: boolean;
 }
 
-/** Roster membership state at the verified signing time (trustProvider). */
-export type LadderRosterState =
-  | 'active' | 'active-then-revoked' | 'expired'
-  | 'revoked' | 'not-yet-valid' | 'unknown-time';
-
 /** Ledger-anchor state as far as THIS screen has checked it. */
 export type LadderOtsState =
   | 'none' | 'pending' | 'confirmed-unchecked' | 'confirmed-verified' | 'invalid';
@@ -148,10 +141,7 @@ export interface LadderInput {
 
   /** External trust resolution for the signer key. */
   tier: TrustTier;
-  /** Roster membership at verified signing time, when tier === 'roster'. */
-  rosterState: LadderRosterState | null;
   /** Names for the detail lines — the projection quotes, never invents. */
-  rosterNewsroom: string | null;
   trustListName: string | null;
   /** Org credential chain when present (multi-cert, links already judged). */
   orgChain: { linksValid: boolean; topSubject: string | null } | null;
@@ -277,35 +267,10 @@ export function projectTrustLadder(input: LadderInput): TrustLadder | null {
   // --- Rung 4: signer identified -------------------------------------------
   // one rung, because identification and accession are one
   // fact — the file alone can never name a signer; only vouching OUTSIDE
-  // the file (a roster with timing evaluated, or a curated trust list)
-  // identifies anyone. A self-asserted org root is NOT identification.
-  // Roster timing red flags are the rung's one failure.
+  // the file (a curated trust list) identifies anyone. A self-asserted org
+  // root is NOT identification.
   let knownKey: RungDraft;
-  if (input.tier === 'roster' && (input.rosterState === 'revoked' || input.rosterState === 'not-yet-valid')) {
-    knownKey = {
-      id: 'known-key', label: 'Signer identified', state: 'failed',
-      detail: input.rosterState === 'revoked'
-        ? `Signed after this key was revoked from the ${input.rosterNewsroom ?? 'newsroom'} roster.`
-        : "Signed before this key's roster membership began.",
-    };
-  } else if (input.tier === 'roster' && (input.rosterState === 'active' || input.rosterState === 'active-then-revoked')) {
-    knownKey = {
-      id: 'known-key', label: 'Signer identified', state: 'reached',
-      detail: input.rosterState === 'active-then-revoked'
-        ? `Vouched for by the ${input.rosterNewsroom ?? 'newsroom'} roster — membership was valid at signing and revoked later; this capture predates the revocation.`
-        : `Vouched for by the ${input.rosterNewsroom ?? 'newsroom'} roster — membership valid at the verified signing time.`,
-    };
-  } else if (input.tier === 'roster' && input.rosterState === 'expired') {
-    knownKey = {
-      id: 'known-key', label: 'Signer identified', state: 'unreached',
-      detail: `On the ${input.rosterNewsroom ?? 'newsroom'} roster, but membership had expired before the verified signing time.`,
-    };
-  } else if (input.tier === 'roster' && input.rosterState === 'unknown-time') {
-    knownKey = {
-      id: 'known-key', label: 'Signer identified', state: 'unreached',
-      detail: `On the ${input.rosterNewsroom ?? 'newsroom'} roster. Without a countersigned time, this app cannot tell whether they were still a member when they signed.`,
-    };
-  } else if (input.tier === 'trust-list') {
+  if (input.tier === 'trust-list') {
     knownKey = {
       id: 'known-key', label: 'Signer identified', state: 'reached',
       detail: `Accessioned by the ${input.trustListName ?? 'curated'} trust list.`,

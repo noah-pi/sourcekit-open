@@ -50,7 +50,6 @@ import { buildC2paSegment, parseManifest, parseManifestChain, verifyManifest, ex
 import { PNG_SIGNATURE, caBxChunk, extractCaBx } from './png.mts';
 import { parseRootBoxes, extractC2paStoreBmff, buildC2paUuidBox } from './bmff.mts';
 import { buildSelfSignedCert } from './cert.mts';
-import { createRoster, resignRoster, resolveInRoster, rotateEntry, revokeEntry, verifyRosterSignature, type Roster } from './roster.mts';
 import { OTS_MAGIC, buildPendingReceipt, parseOtsReceipt, verifyOtsReceipt } from './ots.mts';
 import { buildHashClaim, buildProofBundle, isHashClaim, isProofBundle,
   exportEntriesToCsv, exportEntriesToGeoJson, exportEntriesToKml, type ExportEntry } from './proofBundle.mts';
@@ -528,79 +527,6 @@ console.log('\n— update-chain evaluation + multi-exclusion hash.data —');
 
 
 // ---------------------------------------------------------------------------
-// Signed newsroom roster (portable trust). The editor signature is
-// load-bearing and membership is evaluated at the verified signing time, which
-// is what the departed-photographer case depends on.
-// ---------------------------------------------------------------------------
-{
-  const { roster, editorPrivateKeyHex } = await createRoster({
-    newsroom: 'The Examples Gazette',
-    editorName: 'Ed Itor',
-    entries: [
-      { fingerprint: 'a'.repeat(64), name: 'Mo Raph', role: 'staff photographer', validFrom: '2026-01-01T00:00:00Z', validTo: null, revokedAt: null },
-      { fingerprint: 'b'.repeat(64), name: 'De Parted', role: 'stringer', validFrom: '2026-01-01T00:00:00Z', validTo: null, revokedAt: '2026-06-01T00:00:00Z' },
-      { fingerprint: 'c'.repeat(64), name: 'Ex Pired', role: 'stringer', validFrom: '2026-01-01T00:00:00Z', validTo: '2026-03-01T00:00:00Z', revokedAt: null },
-      { fingerprint: 'd'.repeat(64), name: 'Fu Ture', role: 'intern', validFrom: '2027-01-01T00:00:00Z', validTo: null, revokedAt: null },
-    ],
-  });
-  const sig = verifyRosterSignature(roster);
-  check('roster: editor signature verifies + fingerprint binds', sig.valid && sig.fingerprintMatches);
-
-  const tampered = { ...roster, entries: roster.entries.map((e, i) => i === 0 ? { ...e, name: 'Im Poster' } : e) };
-  check('roster: a renamed member breaks the editor signature', !verifyRosterSignature(tampered as Roster).valid);
-
-  const AT_ACTIVE = Date.parse('2026-04-01T00:00:00Z');
-  const hit = resolveInRoster(roster, 'a'.repeat(64), AT_ACTIVE);
-  check('roster: listed member resolves active at a valid time', hit?.state === 'active' && hit.entry.name === 'Mo Raph');
-  check('roster: unlisted key stays unknown', resolveInRoster(roster, 'e'.repeat(64), AT_ACTIVE) === null);
-
-  const preRevocation = Date.parse('2026-05-01T00:00:00Z');
-  const postRevocation = Date.parse('2026-07-01T00:00:00Z');
-  check('roster: capture before a later revocation stays genuine (departed-photographer case)',
-    resolveInRoster(roster, 'b'.repeat(64), preRevocation)?.state === 'active-then-revoked');
-  check('roster: capture AFTER revocation is a red flag',
-    resolveInRoster(roster, 'b'.repeat(64), postRevocation)?.state === 'revoked');
-  check('roster: capture after membership expiry reads expired',
-    resolveInRoster(roster, 'c'.repeat(64), AT_ACTIVE)?.state === 'expired');
-  check('roster: capture before validity begins reads not-yet-valid',
-    resolveInRoster(roster, 'd'.repeat(64), AT_ACTIVE)?.state === 'not-yet-valid');
-  check('roster: no verified time → honestly unevaluable',
-    resolveInRoster(roster, 'a'.repeat(64), null)?.state === 'unknown-time');
-
-  // Rotation: old fingerprint revoked, new one valid from now.
-  const rotated = rotateEntry(roster.entries, 'a'.repeat(64), {
-    fingerprint: 'f'.repeat(64), name: 'Mo Raph', role: 'staff photographer', validFrom: '', validTo: null, revokedAt: null,
-  });
-  const rotatedRoster = await resignRoster(roster, editorPrivateKeyHex, rotated);
-  check('roster: rotation re-signs and old key reads revoked after rotation',
-    verifyRosterSignature(rotatedRoster).valid &&
-    resolveInRoster(rotatedRoster, 'a'.repeat(64), Date.now() + 60_000)?.state === 'revoked' &&
-    resolveInRoster(rotatedRoster, 'f'.repeat(64), Date.now() + 60_000)?.state === 'active');
-
-  let wrongKeyThrew = false;
-  try { await resignRoster(roster, '00'.repeat(32), roster.entries); } catch { wrongKeyThrew = true; }
-  check('roster: re-signing with the wrong editor key is refused', wrongKeyThrew);
-
-  // Revocation, end to end: revoke marks the entry as of now, the re-signed
-  // roster verifies, past captures stay genuine, and anything signed after the
-  // revocation reads as a red flag.
-  const revokedEntries = revokeEntry(roster.entries, 'a'.repeat(64));
-  check('roster: revocation marks only the named member',
-    revokedEntries.find((e) => e.fingerprint === 'a'.repeat(64))?.revokedAt !== null &&
-    revokedEntries.filter((e) => e.revokedAt !== null).length === 2); // 'a' now + 'b' from the fixture
-  const revokedRoster = await resignRoster(roster, editorPrivateKeyHex, revokedEntries);
-  check('roster: revoked roster re-signs and verifies', verifyRosterSignature(revokedRoster).valid);
-  const revokeAt = Date.parse(revokedEntries[0].revokedAt!);
-  check('roster: a capture signed BEFORE the revocation stays genuine',
-    resolveInRoster(revokedRoster, 'a'.repeat(64), revokeAt - 60_000)?.state === 'active-then-revoked');
-  check('roster: a capture signed AFTER the revocation reads revoked',
-    resolveInRoster(revokedRoster, 'a'.repeat(64), revokeAt + 60_000)?.state === 'revoked');
-  check('roster: other members are untouched by the revocation',
-    resolveInRoster(revokedRoster, 'd'.repeat(64), revokeAt + 60_000)?.state === 'not-yet-valid');
-}
-
-
-// ---------------------------------------------------------------------------
 // OpenTimestamps receipts (ledger time, separate from authority time).
 // ---------------------------------------------------------------------------
 {
@@ -855,9 +781,11 @@ console.log('\n— update-chain evaluation + multi-exclusion hash.data —');
       }
       return true;
     })());
+  // refreshBeacon asks for the tip height, then the hash of the block one
+  // below it (/block-height/<tip-1>), and records that block.
   const okFetch = (async (url: string) => ({
     ok: true,
-    text: async () => (url.endsWith('/tip/hash') ? TIP_HASH : '840001'),
+    text: async () => (url.endsWith('/tip/height') ? '840002' : url.endsWith('/block-height/840001') ? TIP_HASH : 'unexpected'),
   })) as unknown as typeof fetch;
   check('beacon: no cache → currentBeacon is null (absent, never fabricated)',
     currentBeacon() === null);
@@ -867,7 +795,7 @@ console.log('\n— update-chain evaluation + multi-exclusion hash.data —');
     got.source === 'mempool.space');
   const regressingFetch = (async (url: string) => ({
     ok: true,
-    text: async () => (url.endsWith('/tip/hash') ? 'ef'.repeat(32) : '840000'),
+    text: async () => (url.endsWith('/tip/height') ? '840001' : url.endsWith('/block-height/840000') ? 'ef'.repeat(32) : 'unexpected'),
   })) as unknown as typeof fetch;
   const reg = await refreshBeacon(regressingFetch);
   check('beacon: a height regression never moves the lower bound backwards',
@@ -884,7 +812,7 @@ console.log('\n— update-chain evaluation + multi-exclusion hash.data —');
   check('beacon: pinning overrides the endpoint pool',
     (await (async () => {
       let hit = '';
-      const spyFetch = (async (url: string) => { hit = url; return { ok: true, text: async () => (url.endsWith('/tip/hash') ? 'ab'.repeat(32) : '840002') }; }) as unknown as typeof fetch;
+      const spyFetch = (async (url: string) => { hit = url; return { ok: true, text: async () => (url.endsWith('/tip/height') ? '840003' : 'ab'.repeat(32)) }; }) as unknown as typeof fetch;
       await refreshBeacon(spyFetch);
       return hit.startsWith('https://node.newsroom.example/') && currentBeacon()?.blockHeight === 840002;
     })()));
@@ -1340,10 +1268,10 @@ console.log('\n— the label: every word, from state —');
   check('label: a proven seal says Apple in green', row(base, 'seal').word === 'Apple' && row(base, 'seal').tone === 'established' && row(base, 'seal').answer === 'No');
   check('label: the countersigned time is the answer and the phone clock is the caption',
     row(base, 'time').answer.includes('10') && /phone clock/.test(row(base, 'time').caption), row(base, 'time').answer + ' | ' + row(base, 'time').caption);
-  check('label: the authority is named from the pinned list, with Bitcoin', row(base, 'time').word === 'FreeTSA · Bitcoin', row(base, 'time').word);
+  check('label: the authority is named from the pinned list; an unchecked beacon adds no Bitcoin', row(base, 'time').word === 'FreeTSA', row(base, 'time').word);
   check('label: location is Device-reported with a map link at the end', row(base, 'place').word === 'Device-reported' && row(base, 'place').link?.label === 'Open in Maps');
   check('label: no name attached reads Not provided', row(base, 'who').word === 'Not provided' && row(base, 'who').answer === 'Signer unknown');
-  check('label: strip carries Sealed, Attested, Countersigned, Anchored', base.strip?.stamps.map((s) => s.label).join(',') === 'Sealed,Attested,Countersigned,Anchored', base.strip?.stamps.map((s) => s.label).join(','));
+  check('label: strip carries Sealed, Attested, Countersigned; an unchecked beacon is not Anchored', base.strip?.stamps.map((s) => s.label).join(',') === 'Sealed,Attested,Countersigned', base.strip?.stamps.map((s) => s.label).join(','));
 
   const redacted = labelFor(rec({ deidentified: { at: '2026-09-06T04:00:00Z', fields: ['identity'] } }), proven);
   check('label: a de-identified copy reads Redacted', row(redacted, 'who').word === 'Redacted');
@@ -1355,7 +1283,7 @@ console.log('\n— the label: every word, from state —');
   check('label: a website that published the key is Domain verified, in green', row(site, 'who').word === 'Domain verified' && row(site, 'who').tone === 'established');
 
   const certified = labelFor(rec({ identity: { author: 'Noah', organization: null }, orgCredential: { issuer: 'Some CA', subject: 'Noah' } }), proven);
-  check('label: an issuer-checked person is Verified', row(certified, 'who').word === 'Verified');
+  check('label: an org credential the record copies about itself, with no chain behind it, is only Self reported', row(certified, 'who').word === 'Self reported', row(certified, 'who').word);
 
   const refused: ReportView = { ...proven, c2pa: { ...proven.c2pa!, appAttest: { present: true, valid: false, reason: 'the per-capture signature does not verify' } } };
   const r2 = labelFor(rec(), refused);

@@ -20,22 +20,45 @@
  *
  * Keys are stored per assignment label (hashed into the keychain alias, so
  * the label itself is not a keychain enumeration leak).
+ *
+ * Each assignment also has its own ML-DSA-65 key for the record's
+ * post-quantum layer (software custody, a 32-byte seed in the keychain). It
+ * is drawn independently at random — never derived from the P-256 key, since
+ * a quantum attacker who recovers that key from its public half would then
+ * hold the PQ key too, which is the one thing the PQ layer exists to
+ * survive — and never the device's PQ key, which would re-link every
+ * assignment to the device. It shares the P-256 key's lifecycle: the seed
+ * records the P-256 fingerprint it was born beside, so a rotated or deleted
+ * assignment key retires its PQ key with it, and a PQ seed found beside a
+ * different P-256 key is discarded, not reused.
  */
 
 import * as SecureStore from 'expo-secure-store';
 import { p256 } from '@noble/curves/p256';
 import { sha256 } from '@noble/hashes/sha256';
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8ToBytes } from './bytes';
+import { randomBytes } from '@noble/hashes/utils';
 import { buildSelfSignedCert } from './cert';
 import type { DeviceSigner } from './deviceKey';
+import { pqKeyPairFromSeed } from './pq';
+import { softwarePqSigner, type PqSigner } from './pqSigner';
 
 const KEY_PREFIX = 'verify_assignment_key_';
+const PQ_PREFIX = 'verify_assignment_pq_';
 const OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
 };
 
+function labelHash(label: string): string {
+  return bytesToHex(sha256(utf8ToBytes(label.trim().toLowerCase()))).slice(0, 24);
+}
+
 function aliasFor(label: string): string {
-  return KEY_PREFIX + bytesToHex(sha256(utf8ToBytes(label.trim().toLowerCase()))).slice(0, 24);
+  return KEY_PREFIX + labelHash(label);
+}
+
+function pqAliasFor(label: string): string {
+  return PQ_PREFIX + labelHash(label);
 }
 
 function signerFrom(privateKeyHex: string): DeviceSigner {
@@ -63,8 +86,13 @@ export async function getAssignmentKey(label: string): Promise<DeviceSigner> {
   return signerFrom(privateKeyHex);
 }
 
-/** Fresh key for the assignment; past captures stay verifiable under the old fingerprint. */
+/**
+ * Fresh key for the assignment; past captures stay verifiable under the old
+ * fingerprint. The assignment's PQ key is retired with it (the next capture
+ * draws a new one).
+ */
 export async function regenerateAssignmentKey(label: string): Promise<DeviceSigner> {
+  await SecureStore.deleteItemAsync(pqAliasFor(label), OPTIONS);
   const privateKeyHex = bytesToHex(p256.utils.randomPrivateKey());
   await SecureStore.setItemAsync(aliasFor(label), privateKeyHex, OPTIONS);
   return signerFrom(privateKeyHex);
@@ -72,6 +100,41 @@ export async function regenerateAssignmentKey(label: string): Promise<DeviceSign
 
 export async function deleteAssignmentKey(label: string): Promise<void> {
   await SecureStore.deleteItemAsync(aliasFor(label), OPTIONS);
+  await SecureStore.deleteItemAsync(pqAliasFor(label), OPTIONS);
+}
+
+interface AssignmentPqState {
+  v: 1;
+  /** 32-byte ML-DSA-65 seed, base64. */
+  seed: string;
+  enrolledAt: string;
+  /** Fingerprint of the P-256 assignment key this PQ key was born beside. */
+  boundTo: string;
+}
+
+/**
+ * The assignment's own ML-DSA-65 signer, generated on first use beside
+ * `assignmentKey` (the signer getAssignmentKey returned for the same
+ * label). Software custody; committed as such. A stored seed bound to a
+ * different P-256 key is replaced, never reused.
+ */
+export async function getAssignmentPqKey(label: string, assignmentKey: DeviceSigner): Promise<PqSigner> {
+  const alias = pqAliasFor(label);
+  const raw = await SecureStore.getItemAsync(alias, OPTIONS);
+  if (raw) {
+    try {
+      const st = JSON.parse(raw) as Partial<AssignmentPqState>;
+      if (st.v === 1 && typeof st.seed === 'string' && typeof st.enrolledAt === 'string' && st.boundTo === assignmentKey.fingerprint) {
+        return softwarePqSigner({ ...pqKeyPairFromSeed(base64ToBytes(st.seed)), enrolledAt: st.enrolledAt });
+      }
+    } catch {
+      // unreadable: replaced below
+    }
+  }
+  const seed = randomBytes(32);
+  const state: AssignmentPqState = { v: 1, seed: bytesToBase64(seed), enrolledAt: new Date().toISOString(), boundTo: assignmentKey.fingerprint };
+  await SecureStore.setItemAsync(alias, JSON.stringify(state), OPTIONS);
+  return softwarePqSigner({ ...pqKeyPairFromSeed(seed), enrolledAt: state.enrolledAt });
 }
 
 /** Self-signed certificate for an assignment key (the x5chain for its manifests). */

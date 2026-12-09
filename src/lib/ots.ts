@@ -52,6 +52,20 @@ const OTS_VERSION = 1;
 // Op tags: 0xf0 append, 0xf1 prepend (OpAppend.TAG / OpPrepend.TAG).
 // Swapping the two yields a wrong Merkle root.
 const OP_SHA256 = 0x08;
+/**
+ * The reference implementations' cap on an operation's result (python-
+ * opentimestamps MAX_MSG_LENGTH). Without it a receipt of repeated appends
+ * grows the message quadratically, and Inspect parses receipts from any
+ * file it is handed, so one crafted file could hang the screen.
+ */
+const MAX_MSG_LENGTH = 4096;
+/**
+ * Ceiling on a linear receipt's length in operations. A real one is the
+ * calendar's aggregation path plus a transaction and a Merkle path, a few
+ * hundred at most; the cap bounds the cost of a hostile one (4,096 bytes
+ * of copying per op at worst).
+ */
+const MAX_OPS = 4096;
 const OP_APPEND = 0xf0;
 const OP_PREPEND = 0xf1;
 
@@ -162,15 +176,19 @@ export function parseOtsReceipt(raw: Uint8Array): OtsReceipt | null {
     const attestations: OtsAttestation[] = [];
     let chainComplete = false;
 
+    let ops = 0;
     for (;;) {
       if (c.eof) { chainComplete = true; break; }
+      if (++ops > MAX_OPS) return null;
       const tag = c.byte();
       if (tag === 0x00) {
         attestations.push(parseAttestation(c, bytesToHex(msg)));
       } else if (tag === OP_APPEND) {
         msg = concatBytes(msg, c.varbytes());
+        if (msg.length > MAX_MSG_LENGTH) return null;
       } else if (tag === OP_PREPEND) {
         msg = concatBytes(c.varbytes(), msg);
+        if (msg.length > MAX_MSG_LENGTH) return null;
       } else if (tag === OP_SHA256) {
         msg = sha256(msg);
       } else if (tag === 0xff) {

@@ -43,6 +43,11 @@ import MachO // explicit import: _dyld_image_count/_dyld_get_image_name are not 
  * seal(payload:) -> String SHA-256 + sign in one call, standard key
  * sealBio(payloads:, reason:) -> [String] one scan per call (async)
  * deviceIntegrity -> [String: Any] active-instrumentation findings
+ * pqIsAvailable -> Bool iOS 26+ Enclave ML-DSA-65 (PqEnclaveKey.swift)
+ * pqGetPublicKey -> String? base64 1952-byte FIPS 204 public key (throws on keychain error)
+ * pqGenerateKey -> String always a fresh key, replacing the stored blob
+ * pqSign(message:, context:) -> String ML-DSA-65; refuses any context but the record layer's
+ * pqDeleteKey -> Void
  */
 public class SecureEnclaveModule: Module {
   private let keyTag = "com.verify.camera.signing-key"
@@ -204,6 +209,36 @@ public class SecureEnclaveModule: Module {
     /// Releases and invalidates any held context. Safe to call when empty.
     Function("sealBioRelease") { () -> Void in
       SealContextVault.shared.release()
+    }
+
+    // MARK: ML-DSA-65 (iOS 26+; PqEnclaveKey.swift; UNBUILT)
+
+    Function("pqIsAvailable") { () -> Bool in
+      PqEnclaveKey.isAvailable()
+    }
+
+    // Throws on a keychain failure; nil means no usable key (see PqEnclaveKey).
+    Function("pqGetPublicKey") { () throws -> String? in
+      try PqEnclaveKey.publicKeyBase64()
+    }
+
+    Function("pqGenerateKey") { () throws -> String in
+      try PqEnclaveKey.generate()
+    }
+
+    // Gated like seal: the PQ signature rides the same record as the P-256
+    // seal, so it refuses under the same instrumentation findings.
+    Function("pqSign") { (messageBase64: String, contextBase64: String) throws -> String in
+      try self.gateOnInstrumentation()
+      guard let message = Data(base64Encoded: messageBase64),
+            let context = Data(base64Encoded: contextBase64), context.count <= 255 else {
+        throw PqEnclaveError.badInput
+      }
+      return try PqEnclaveKey.sign(message: message, context: context)
+    }
+
+    Function("pqDeleteKey") { () -> Void in
+      PqEnclaveKey.delete()
     }
 
     Function("deviceIntegrity") { () -> [String: Any] in

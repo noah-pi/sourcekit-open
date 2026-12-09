@@ -12,7 +12,7 @@
  */
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
-import { deleteItem, destroyVault, sealVaultJson } from './vaultFs.mts';
+import { deleteItem, destroyVault, listItems, sealVaultJson } from './vaultFs.mts';
 import { documentDirectory } from './shim-fs.mts';
 import * as SecureStore from './shim-secure-store.mts';
 
@@ -32,7 +32,12 @@ const INDEX_FILE = `${VAULT_DIR}index.json`;
 // rather than the passcode fallback.
 await SecureStore.setItemAsync('verify_vault_key_v1', Buffer.from(crypto.randomBytes(32)).toString('base64'));
 
-function seedItemWithDisclosure(id: string): void {
+// The fixture writes a v1 plaintext index, as an older build did. Once the app
+// has sealed the index it refuses a plaintext one (a planted index), so each
+// seed starts from a vault that has not been sealed yet.
+async function seedItemWithDisclosure(id: string): Promise<void> {
+  await SecureStore.deleteItemAsync('verify_vault_index_sealed_v2');
+  fs.rmSync(p(`${VAULT_DIR}index.json.tmp`), { force: true });
   fs.mkdirSync(p(DISC_DIR), { recursive: true });
   fs.mkdirSync(p(VAULT_DIR), { recursive: true });
   fs.writeFileSync(p(INDEX_FILE), JSON.stringify({
@@ -50,7 +55,7 @@ async function writeDisclosureFiles(id: string): Promise<void> {
 section('deleteItem takes the disclosure state + chunk maps with it (A-I-2)');
 
 {
-  seedItemWithDisclosure('item-hygiene');
+  await seedItemWithDisclosure('item-hygiene');
   await writeDisclosureFiles('item-hygiene');
   check('fixture: both disclosure files exist',
     fs.existsSync(p(`${DISC_DIR}item-hygiene.json`)) && fs.existsSync(p(`${DISC_DIR}item-hygiene.chunks.json`)));
@@ -58,10 +63,10 @@ section('deleteItem takes the disclosure state + chunk maps with it (A-I-2)');
   check('deleteItem removes the disclosure state', !fs.existsSync(p(`${DISC_DIR}item-hygiene.json`)));
   check('deleteItem removes the chunk maps', !fs.existsSync(p(`${DISC_DIR}item-hygiene.chunks.json`)));
   check('deleteItem removes the item from the index',
-    !JSON.parse(fs.readFileSync(p(INDEX_FILE), 'utf8')).items.some((i: { id: string }) => i.id === 'item-hygiene'));
+    !(await listItems()).some((i: { id: string }) => i.id === 'item-hygiene'));
 
   // Idempotence: deleting an item that never had disclosure files must not throw.
-  seedItemWithDisclosure('item-no-disc');
+  await seedItemWithDisclosure('item-no-disc');
   let threw = '';
   try { await deleteItem('item-no-disc'); } catch (e) { threw = (e as Error).message; }
   check('deleteItem is idempotent when the disclosure files are absent', threw === '', threw);
@@ -71,7 +76,7 @@ section('deleteItem takes the disclosure state + chunk maps with it (A-I-2)');
 section('destroyVault removes the whole disclosure directory (A-I-2)');
 
 {
-  seedItemWithDisclosure('item-nuke');
+  await seedItemWithDisclosure('item-nuke');
   await writeDisclosureFiles('item-nuke');
   await destroyVault();
   check('destroyVault removes the disclosure directory', !fs.existsSync(p(DISC_DIR)));

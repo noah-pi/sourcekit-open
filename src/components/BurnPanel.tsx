@@ -2,12 +2,13 @@
 // Written with AI assistance. Verification: docs/PROVENANCE.md.
 /**
  * BurnPanel: the selective-disclosure lock surface. User-facing language is
- * "lock forever", not "burn". Locking destroys the master seed, the only key
- * material that opens the sealed details; the seal itself is unaffected. Every
- * lock is written to the event log, and a scheduled lock fires on the next
- * foreground after the deadline, not at the wall-clock instant. The
- * confirmation sheet shows BURN_FINALITY_WORDING verbatim
- * (src/disclosure/burn.ts).
+ * "lock forever", not "burn". Locking deletes the item's disclosure key, the
+ * only key that opens the master seed, and the seed is what proves withheld
+ * details; the details themselves and the seal are unaffected. Every lock is
+ * written to the event log, and a scheduled lock fires on the next foreground
+ * after the deadline, not at the wall-clock instant. The confirmation sheet
+ * shows burnFinalityWording(state) verbatim (src/disclosure/burn.ts), which
+ * claims a key deletion only where the store performs one.
  */
 
 import React, { useState } from 'react';
@@ -15,7 +16,7 @@ import { View, Text, StyleSheet, Modal, Pressable } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { colors, spacing, radii, fontSize, useThemedStyles, useEffectiveScheme } from '../theme';
 import { Button, Chip, Divider } from './ui';
-import { BURN_FINALITY_WORDING, type DisclosureItemState } from '../disclosure/burn';
+import { burnFinalityWording, type DisclosureItemState } from '../disclosure/burn';
 
 /** Policy options. `undefined` = the default: never burn. */
 const POLICIES: { label: string; hours?: number }[] = [
@@ -50,7 +51,9 @@ export function BurnPanel({ state, busy, onSetPolicy, onBurnNow }: {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [policyOpen, setPolicyOpen] = useState(false);
   const burned = state.masterSeedHex === undefined;
+  const seedLost = state.seedLost !== undefined;
   const deadline = burnDeadline(state);
+  const wording = burnFinalityWording(state);
 
   return (
     <View>
@@ -58,9 +61,9 @@ export function BurnPanel({ state, busy, onSetPolicy, onBurnNow }: {
       {!burned ? (
         <View>
           <Text style={styles.blockNoteFirst}>
-            Details like your name and location are locked inside this exhibit. They can be opened
-            one at a time, or locked forever so no one can ever open them. The seal is unaffected
-            either way.
+            Details like your name and location are held back inside this exhibit. You can open
+            them one at a time, or lock them forever so they can no longer be proven. The seal is
+            unaffected either way.
           </Text>
           <View style={styles.statusRow}>
             <Text style={styles.statusKey}>Status</Text>
@@ -127,10 +130,12 @@ export function BurnPanel({ state, busy, onSetPolicy, onBurnNow }: {
           <View style={styles.statusRow}>
             <Text style={styles.statusKey}>Status</Text>
             <Text style={[styles.statusVal, { color: colors.danger }]}>
-              Locked forever{state.burnedAt ? ` · ${fmt(state.burnedAt)}` : ''}
+              {seedLost
+                ? 'Key missing · not locked'
+                : `Locked forever${state.burnedAt ? ` · ${fmt(state.burnedAt)}` : ''}`}
             </Text>
           </View>
-          <Text style={styles.burnedWording}>{BURN_FINALITY_WORDING}</Text>
+          <Text style={styles.burnedWording}>{wording}</Text>
         </View>
       )}
 
@@ -156,7 +161,7 @@ export function BurnPanel({ state, busy, onSetPolicy, onBurnNow }: {
       {state.burnFailure ? (
         <View style={styles.failureBox}>
           <Text style={styles.failureTitle}>
-            A scheduled lock failed · {fmt(state.burnFailure.at)}
+            A lock failed · {fmt(state.burnFailure.at)}
           </Text>
           <Text selectable style={styles.failureError}>{state.burnFailure.error}</Text>
           <Text style={styles.failureNote}>
@@ -171,7 +176,7 @@ export function BurnPanel({ state, busy, onSetPolicy, onBurnNow }: {
           <View style={styles.sheet}>
             <Ionicons name="flame" size={26} color={colors.danger} />
             <Text style={styles.sheetTitle}>Lock forever?</Text>
-            <Text style={styles.sheetWording}>{BURN_FINALITY_WORDING}</Text>
+            <Text style={styles.sheetWording}>{wording}</Text>
             <Text style={styles.sheetNote}>
               This happens now, whatever the schedule says, and it is recorded in this exhibit’s log.
             </Text>

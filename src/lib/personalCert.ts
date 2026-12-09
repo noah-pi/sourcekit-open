@@ -19,11 +19,13 @@
  * key is not exportable, so a second device needs its own certificate for
  * its own key.
  *
- * Trust is evaluated, never assumed. A certificate carrying the document-
- * signing purpose is recognized outright, as CAWG requires. One carrying
- * email protection is recognized only when its chain reaches an anchor list
- * the device actually holds — otherwise it is stored and used, and reported
- * as self-asserted. Being unrecognized here is not the same as being
+ * Trust is evaluated, never assumed. A certificate is called trusted only
+ * when its chain reaches an anchor list the device actually holds. The
+ * document-signing purpose is one CAWG accepts without naming anchors for
+ * it, but accepting a purpose is not checking an issuer: anyone can mint a
+ * certificate with that purpose under a CA named after anybody. Such a
+ * certificate reads as "purpose recognized, issuer not checked", never as
+ * Trusted. Anything else is stored and used, and reported as self-asserted. Being unrecognized here is not the same as being
  * unrecognized everywhere: this device carries the lists it carries, and a
  * recipient's tool may hold more.
  *
@@ -54,6 +56,8 @@ const OPTIONS: SecureStore.SecureStoreOptions = {
  */
 export type IdentityTrust =
   | { level: 'trusted'; recognizedBy: string }
+  /** Document-signing purpose, issuer reaches no anchor this device holds. */
+  | { level: 'purpose-only'; reason: string }
   | { level: 'self-asserted'; reason: string };
 
 export interface PersonalCredential {
@@ -81,21 +85,28 @@ export function issuerLabel(info: PersonalCredential['info']): string {
 /**
  * Reads the trust outcome for a certificate and its chain.
  *
- * Document signing short-circuits: the specification requires that purpose
- * to be accepted and names no trust anchors for it, so a chain check would
- * be inventing a requirement.
+ * Only an anchor earns 'trusted', and only over links that verify: a CA
+ * certificate copied from a list and placed beside a leaf it never signed
+ * must not lend the leaf its name. The document-signing purpose used to
+ * short-circuit to 'trusted' with no look at the issuer at all, which put a
+ * green Trusted on any self-made certificate with that purpose.
  */
 export async function evaluateIdentityTrust(
   leafDer: Uint8Array,
   caDer: Uint8Array | null,
+  nowMs: number = Date.now(),
 ): Promise<IdentityTrust> {
   const leaf = parseCertificate(leafDer);
-  if (hasKeyPurpose(leaf, OID_KP_DOCUMENT_SIGNING)) {
-    return { level: 'trusted', recognizedBy: 'the document-signing purpose, which needs no trust anchor' };
-  }
   const chain = caDer ? [leafDer, caDer] : [leafDer];
-  const list = await anchorListFor(chain.map((d) => bytesToHex(sha256(d))));
+  const linksHold = chain.length === 1 || verifyChain(chain, [], nowMs).linksValid;
+  const list = linksHold ? await anchorListFor(chain.map((d) => bytesToHex(sha256(d)))) : null;
   if (list) return { level: 'trusted', recognizedBy: list.name };
+  if (hasKeyPurpose(leaf, OID_KP_DOCUMENT_SIGNING)) {
+    return {
+      level: 'purpose-only',
+      reason: 'Recognized purpose; issuer not checked on this device. The certificate is marked for document signing, which identity tools accept, but nothing here confirms who issued it.',
+    };
+  }
   return {
     level: 'self-asserted',
     reason: 'This device does not carry a list naming that issuer. A recipient whose tool carries one will still see it as verified.',

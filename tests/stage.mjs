@@ -52,12 +52,12 @@ const STAGE = [
   'src/lib/evidenceDigest.ts',
   'src/lib/x509.ts', 'src/lib/rfc3161.ts', 'src/lib/tsaTrustList.ts', 'src/lib/exif.ts', 'src/lib/beacon.ts', 'src/lib/phash.ts', 'src/lib/rephoto.ts', 'src/lib/roc.ts',
   'src/lib/opticalflow.ts', 'src/lib/imuflow.ts', 'src/lib/appleAttestRoot.ts',
-  'src/lib/roster.ts', 'src/lib/ots.ts', 'src/lib/proofBundle.ts',
+  'src/lib/ots.ts', 'src/lib/proofBundle.ts',
   // Signer Information: the three credential kinds a capture can name, and
   // the anchor lists that decide which of them reads as trusted.
   'src/lib/orgCert.ts', 'src/lib/siteCredential.ts', 'src/lib/personalCert.ts',
   'src/lib/identityTrustList.ts', 'src/lib/identity.ts',
-  'src/lib/shamir.ts', 'src/lib/pq.ts',
+  'src/lib/pq.ts',
   'src/lib/trustLadder.ts', 'src/lib/trustProvider.ts',
   'src/lib/signerTrustList.ts', 'src/reader/foreign.ts',
   // Runtime gate for the c2pa-swift signing arm. Staged so attest.ts resolves;
@@ -82,6 +82,12 @@ const STAGE = [
   // Enclave bridge resolves to the absent-module case via shim-modules-core.
   'src/lib/integrity.ts', 'src/lib/enclave.ts',
   'src/sensors/motion.ts',
+  'src/vault/vaultNative.ts',
+  'src/vault/disclosureStore.ts',
+  'src/lib/pqSigner.ts',
+  'src/lib/pqKeyStore.ts',
+  'src/lib/otsClient.ts',
+  'src/vault/indexCodec.ts',
 ];
 
 function rewrite(src, fname) {
@@ -150,7 +156,6 @@ for (const rel of STAGE) {
 // pins that each rung reads only signature-covered evidence.
 for (const [name, rel] of [
   ['reader-types', 'src/reader/types.ts'],
-  ['reader-ladder', 'src/reader/verify/ladder.ts'],
   // The WMM evaluator and its generated table, for the declination gate.
   ['geomag', 'src/reader/verify/geomag.ts'],
   ['wmmCoefficients', 'src/reader/verify/wmmCoefficients.ts'],
@@ -171,6 +176,7 @@ for (const [name, rel] of [
     .replace(/from '\.\.\/\.\.\/provenance\/(\w+)'/g, "from './$1.mts'")
     .replace(/from '\.\.\/\.\.\/reader\/verify\/(\w+)'/g, "from './$1.mts'")
     .replace(/from '\.\.\/\.\.\/reader\/(\w+)'/g, "from './$1.mts'")
+    .replace(/from '\.\.\/\.\.\/lib\/(\w+)'/g, "from './$1.mts'")
     .replace(/from '\.\/(\w+)'/g, "from './$1.mts'");
   fs.writeFileSync(path.join(out, `${name}.mts`), src);
 }

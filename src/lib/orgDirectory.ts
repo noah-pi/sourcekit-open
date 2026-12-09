@@ -88,6 +88,11 @@ export async function fetchOrgCredentialFromDomain(domainInput: string): Promise
         `No Source Kit credential document at ${domain}${WELL_KNOWN_PATHS[0]}. Ask your organization to publish it there.`,
       );
     }
+    // TLS vouches for the domain; a redirect that left HTTPS would make the
+    // stored sourceDomain a claim nothing checked.
+    if (res.url && !res.url.startsWith('https://')) {
+      throw new Error(`${domain} redirected the document away from HTTPS, so it cannot be trusted.`);
+    }
     doc = (await res.json()) as OrgDirectoryDoc;
   } catch (e) {
     if (e instanceof Error && e.name === 'AbortError') {

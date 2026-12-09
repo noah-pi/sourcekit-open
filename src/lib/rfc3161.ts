@@ -5,11 +5,15 @@
  * token, numbered in the code below:
  *   1. TSTInfo messageImprint matches the hash of the timestamped bytes
  *      (the C2PA CounterSignature over the COSE signature).
- *   2. CMS signedAttributes messageDigest matches the TSTInfo hash.
+ *   2. CMS signedAttributes: exactly one contentType (= id-ct-TSTInfo) and
+ *      one messageDigest (= hash of the TSTInfo), and the ESS
+ *      signing-certificate attribute names the certificate that signed.
  *   3. The TSA signature verifies under the TSA certificate's key
  *      (ECDSA P-256/P-384 or RSA PKCS#1 v1.5).
  *   4. genTime comes from the parsed TSTInfo and the TSA cert was valid at
- *      that genTime.
+ *      that genTime; the embedded certificates form one chain whose leaf
+ *      is the certificate that signed (so a pinned certificate found in
+ *      it is above the signing key, never beside or below it).
  *
  * Root anchoring is not performed here; the report names the TSA from its
  * certificate. Pinning lives in src/lib/tsaTrustList.ts.
@@ -18,11 +22,16 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { sha384, sha512 } from '@noble/hashes/sha2';
 import { bytesToHex, bytesToUtf8, equalBytes } from './bytes';
-import { hasKeyPurpose, OID_KP_TIME_STAMPING, parseCertificate, readTlv, verifyChain, verifySignatureWithKey, type ParsedCert } from './x509';
+import { sha1 } from '@noble/hashes/sha1';
+import { hasKeyPurpose, OID_KP_TIME_STAMPING, parseCertificate, readTlv, tlvChildren, verifyChain, verifySignatureWithKey, type ParsedCert, type Tlv } from './x509';
 
 const OID_SIGNED_DATA = '2a864886f70d010702';     // 1.2.840.113549.1.7.2
 const OID_TST_INFO = '2a864886f70d0109100104';    // 1.2.840.113549.1.9.16.1.4
 const OID_MESSAGE_DIGEST = '2a864886f70d010904';  // 1.2.840.113549.1.9.4
+const OID_SUBJECT_KEY_ID = '551d0e';             // 2.5.29.14
+const OID_CONTENT_TYPE = '2a864886f70d010903';    // 1.2.840.113549.1.9.3
+const OID_SIGNING_CERT = '2a864886f70d010910020c';    // 1.2.840.113549.1.9.16.2.12 (ESS, RFC 2634)
+const OID_SIGNING_CERT_V2 = '2a864886f70d010910022f'; // 1.2.840.113549.1.9.16.2.47 (ESS V2, RFC 5035/5816)
 const OID_RSA_ENCRYPTION = '2a864886f70d010101';  // 1.2.840.113549.1.1.1
 const OID_RSA_SHA256 = '2a864886f70d01010b';      // 1.2.840.113549.1.1.11
 const OID_RSA_SHA384 = '2a864886f70d01010c';      // 1.2.840.113549.1.1.12
@@ -73,6 +82,70 @@ const FAIL = (reason: string, tsaFingerprints: string[] = []): TimestampVerifica
 /** A gap in this parser's coverage. Neutral, not a red rung. */
 const UNCHECKED = (reason: string): TimestampVerification =>
   ({ tokenValid: false, reason, genTimeUtc: null, tsaName: null, tsaChainLinksValid: null, tsaFingerprints: [], checked: false });
+
+const ESS_HASH: Record<string, (m: Uint8Array) => Uint8Array> = {
+  [OID_SHA256]: sha256,
+  [OID_SHA384]: sha384,
+  [OID_SHA512]: sha512,
+};
+
+/**
+ * Checks the ESS signing-certificate attribute(s) against the signer cert.
+ * The first ESSCertID names the signing certificate (RFC 2634 §5.4.1); its
+ * hash must be over the signer's DER and, when issuerSerial is present, its
+ * issuer and serial must be the signer's. V1 hashes with SHA-1, which here
+ * only identifies a certificate the CMS signature already binds to a key.
+ * Returns 'ok', 'absent', 'unsupported', or a short mismatch reason.
+ */
+function checkEssSigningCertificate(
+  v1: Tlv | null | 'dup',
+  v2: Tlv | null | 'dup',
+  signer: ParsedCert,
+): 'ok' | 'absent' | 'unsupported' | string {
+  if (v1 === 'dup' || v2 === 'dup') return 'more than one signing-certificate attribute';
+  if (v1 === null && v2 === null) return 'absent';
+  const one = (attr: Tlv, version: 1 | 2): 'ok' | 'unsupported' | string => {
+    // SigningCertificate(V2) ::= SEQUENCE { certs SEQUENCE OF ESSCertID(v2), policies OPTIONAL }
+    if (attr.tag !== 0x30) return 'malformed signing-certificate attribute';
+    const certs = readTlv(attr.content, 0);
+    if (certs.tag !== 0x30 || certs.content.length === 0) return 'empty signing-certificate list';
+    const id = readTlv(certs.content, 0);
+    const fields = tlvChildren(id.content);
+    let i = 0;
+    let hashFn: (m: Uint8Array) => Uint8Array = sha1;
+    if (version === 2) {
+      hashFn = sha256; // ESSCertIDv2 hashAlgorithm DEFAULT id-sha256
+      if (fields[i]?.tag === 0x30) {
+        const alg = bytesToHex(readTlv(fields[i].content, 0).content);
+        const fn = ESS_HASH[alg];
+        if (!fn) return 'unsupported';
+        hashFn = fn;
+        i++;
+      }
+    }
+    const certHash = fields[i++];
+    if (!certHash || certHash.tag !== 0x04) return 'malformed certificate hash';
+    if (!equalBytes(certHash.content, hashFn(signer.der))) return 'certificate hash';
+    const issuerSerial = fields[i];
+    if (issuerSerial) {
+      // IssuerSerial ::= SEQUENCE { issuer GeneralNames, serialNumber INTEGER }
+      if (issuerSerial.tag !== 0x30) return 'malformed issuer/serial';
+      const names = readTlv(issuerSerial.content, 0);
+      const serial = readTlv(issuerSerial.content, names.next);
+      if (serial.tag !== 0x02 || !equalBytes(serial.content, signer.serial)) return 'serial number';
+      // directoryName [4] EXPLICIT Name must be the signer's issuer.
+      const dirNames = tlvChildren(names.content).filter((g) => g.tag === 0xa4);
+      if (dirNames.length > 0 && !dirNames.some((g) => equalBytes(g.content, signer.issuerRaw))) return 'issuer name';
+    }
+    return 'ok';
+  };
+  for (const [attr, version] of [[v1, 1], [v2, 2]] as const) {
+    if (attr === null) continue;
+    const r = one(attr, version);
+    if (r !== 'ok') return r;
+  }
+  return 'ok';
+}
 
 /**
  * Unwraps the RFC 3161 §2.4.2 TimeStampResp envelope
@@ -156,6 +229,10 @@ export function verifyTimestampToken(token: Uint8Array, expectedMessage: Uint8Ar
     const genTimeTlv = readTlv(tst.content, t);
     if (genTimeTlv.tag !== 0x18) return UNCHECKED('genTime missing');
     const g = bytesToUtf8(genTimeTlv.content);
+    // RFC 3161 §2.4.2: UTC ("Z"), seconds present, optional fraction. A
+    // local-time or truncated value would be read by position as something
+    // it is not.
+    if (!/^\d{14}(\.\d+)?Z$/.test(g)) return UNCHECKED('genTime is not a UTC GeneralizedTime');
     const genTimeUtc = `${g.slice(0, 4)}-${g.slice(4, 6)}-${g.slice(6, 8)}T${g.slice(8, 10)}:${g.slice(10, 12)}:${g.slice(12, 14)}Z`;
     const genTimeMs = Date.parse(genTimeUtc);
     // NaN compares false against every validity window, which would read as
@@ -206,9 +283,21 @@ export function verifyTimestampToken(token: Uint8Array, expectedMessage: Uint8Ar
     const si = readTlv(signerInfosSet.content, 0);
     let s = 0;
     s = readTlv(si.content, s).next; // version
-    const sid = readTlv(si.content, s); s = sid.next; // issuerAndSerialNumber
-    const sidIssuer = readTlv(sid.content, 0);
-    const sidSerial = readTlv(sid.content, sidIssuer.next);
+    // SignerIdentifier: issuerAndSerialNumber (SEQUENCE), or [0]
+    // subjectKeyIdentifier (RFC 5652 §5.3, SignerInfo version 3).
+    const sid = readTlv(si.content, s); s = sid.next;
+    const sidMatches: (c: ParsedCert) => boolean = (() => {
+      if (sid.tag === 0x80) {
+        return (c: ParsedCert) => {
+          const ski = c.extensions.get(OID_SUBJECT_KEY_ID);
+          if (!ski) return false;
+          try { return equalBytes(readTlv(ski.value, 0).content, sid.content); } catch { return false; }
+        };
+      }
+      const sidIssuer = readTlv(sid.content, 0);
+      const sidSerial = readTlv(sid.content, sidIssuer.next);
+      return (c: ParsedCert) => equalBytes(c.issuerRaw, sidIssuer.full) && equalBytes(c.serial, sidSerial.content);
+    })();
     const digestAlgTlv = readTlv(si.content, s); s = digestAlgTlv.next; // digestAlgorithm
     const digestAlgOid = bytesToHex(readTlv(digestAlgTlv.content, 0).content);
     const signedAttrs = readTlv(si.content, s); s = signedAttrs.next;
@@ -227,13 +316,11 @@ export function verifyTimestampToken(token: Uint8Array, expectedMessage: Uint8Ar
     const sigTlv = readTlv(si.content, s);
     if (sigTlv.tag !== 0x04) return UNCHECKED('signature missing');
 
-    // Find the signer cert by issuer + serial. The `?? certs[0]` fallback
-    // covers TSAs whose sid does not byte-match an embedded cert; it cannot
-    // mint a false pass, since the CMS signature must still verify against
-    // that cert's key.
-    const signer = certs.find(
-      (c) => equalBytes(c.issuerRaw, sidIssuer.full) && equalBytes(c.serial, sidSerial.content),
-    ) ?? certs[0];
+    // Find the signer cert by its sid. The `?? certs[0]` fallback covers
+    // TSAs whose sid does not byte-match an embedded cert; it cannot mint a
+    // false pass, since the CMS signature must still verify against that
+    // cert's key and that cert must be the leaf of the chain (check 4).
+    const signer = certs.find(sidMatches) ?? certs[0];
     const tsaName = signer.subjectCN ?? signer.subjectOrg;
     // Fingerprints for trust pinning, signer first, then the rest of the
     // embedded chain. Carried through every outcome below.
@@ -248,23 +335,60 @@ export function verifyTimestampToken(token: Uint8Array, expectedMessage: Uint8Ar
       return FAIL(`TSA certificate lacks the id-kp-timeStamping extended key usage (RFC 3161 §2.3)${tsaName ? ` (${tsaName})` : ''}`, tsaFingerprints);
     }
 
-    // Check 2: messageDigest attribute == H(TSTInfo DER) under the CMS
-    // digestAlgorithm this SignerInfo declares.
+    // Check 2: the signed attributes. RFC 5652 §5.3 / §11: exactly one
+    // contentType and one messageDigest attribute, each with exactly one
+    // value. Counting matters: with two messageDigest attributes a
+    // last-one-wins reader checks whichever the forger put last.
     const cmsHash = CMS_DIGEST[digestAlgOid];
     if (!cmsHash) return UNCHECKED(`unsupported CMS digest algorithm (${digestAlgOid})`);
-    let messageDigestOk = false;
+    const attrs = new Map<string, Tlv[][]>();
     let ao = 0;
     while (ao < signedAttrs.content.length) {
       const attr = readTlv(signedAttrs.content, ao);
       ao = attr.next;
       const attrOid = readTlv(attr.content, 0);
-      if (bytesToHex(attrOid.content) === OID_MESSAGE_DIGEST) {
-        const values = readTlv(attr.content, attrOid.next);
-        const v = readTlv(values.content, 0);
-        messageDigestOk = equalBytes(v.content, cmsHash(tst.full));
-      }
+      const values = readTlv(attr.content, attrOid.next);
+      if (values.tag !== 0x31) return FAIL('a signed attribute carries no value set', tsaFingerprints);
+      const key = bytesToHex(attrOid.content);
+      attrs.set(key, [...(attrs.get(key) ?? []), tlvChildren(values.content)]);
     }
-    if (!messageDigestOk) return FAIL('TSTInfo digest does not match the signed attributes', tsaFingerprints);
+    const single = (oid: string): Tlv | null | 'dup' => {
+      const found = attrs.get(oid);
+      if (!found) return null;
+      if (found.length !== 1 || found[0].length !== 1) return 'dup';
+      return found[0][0];
+    };
+
+    // contentType must name id-ct-TSTInfo (RFC 5652 §11.1; RFC 3161 §2.4.2).
+    // It is what binds the signature to "this is a timestamp"; the
+    // eContentType label next to the content is not itself signed.
+    const ct = single(OID_CONTENT_TYPE);
+    if (ct === 'dup') return FAIL('the signed attributes carry more than one content type', tsaFingerprints);
+    if (ct === null) return UNCHECKED('the signed attributes omit the content type RFC 5652 requires; not evaluated');
+    if (ct.tag !== 0x06 || bytesToHex(ct.content) !== OID_TST_INFO) {
+      return FAIL('the signed content type is not a timestamp (TSTInfo)', tsaFingerprints);
+    }
+
+    const md = single(OID_MESSAGE_DIGEST);
+    if (md === 'dup') return FAIL('the signed attributes carry more than one message digest', tsaFingerprints);
+    if (md === null || md.tag !== 0x04 || !equalBytes(md.content, cmsHash(tst.full))) {
+      return FAIL('TSTInfo digest does not match the signed attributes', tsaFingerprints);
+    }
+
+    // ESS signing certificate (RFC 3161 §2.4.1 via RFC 2634 §5.4, or
+    // RFC 5816's V2): the signature commits to WHICH certificate is the
+    // TSA's, so a different certificate for the same key (another name,
+    // another usage) cannot be swapped in. Present and not matching the
+    // signer: fail. Absent: RFC 3161 requires it and OpenSSL's TS verifier
+    // refuses tokens without it; every TSA in the fixtures and pin list
+    // sends it. A token without it is left unevaluated (neutral), not red,
+    // so a nonconforming but genuine TSA is never accused of tampering.
+    const ess = checkEssSigningCertificate(single(OID_SIGNING_CERT), single(OID_SIGNING_CERT_V2), signer);
+    if (ess !== 'ok') {
+      if (ess === 'absent') return UNCHECKED('the token omits the ESS signing-certificate attribute RFC 3161 requires; not evaluated');
+      if (ess === 'unsupported') return UNCHECKED('the ESS signing-certificate attribute uses an unsupported hash; not evaluated');
+      return FAIL(`the signed attributes do not name the certificate that signed this token (${ess})`, tsaFingerprints);
+    }
 
     // Check 3: the CMS signature over the signed attributes. Per RFC 5652
     // §5.4 the signed bytes carry the universal SET OF tag (0x31) in place of
@@ -277,7 +401,10 @@ export function verifyTimestampToken(token: Uint8Array, expectedMessage: Uint8Ar
     }
 
     // Check 4: TSA chain links + the signer cert was valid AT genTime.
-    const chain = verifyChain(certs.map((c) => c.der), [], genTimeMs);
+    // The signer must be the chain's leaf: tsaTrustList anchors by any
+    // pinned fingerprint in the chain, which is only sound when every other
+    // certificate sits ABOVE the key that signed (see verifyChain).
+    const chain = verifyChain(certs.map((c) => c.der), [], genTimeMs, { leafDer: signer.der });
     if (!chain.linksValid) return FAIL(`TSA certificate chain broken: ${chain.reason}`, tsaFingerprints);
     if (genTimeMs < signer.notBeforeMs || genTimeMs > signer.notAfterMs) {
       return FAIL('TSA certificate was not valid at the timestamp time', tsaFingerprints);

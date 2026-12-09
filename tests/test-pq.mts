@@ -18,6 +18,7 @@ import {
   pqSign, pqVerify, pqFingerprint, pqClaimSigner,
   PQ_ALG, PQ_CUSTODY, PQ_SIZES,
 } from './pq.mts';
+import { softwarePqSigner } from './pqSigner.mts';
 import { buildRecord } from './manifest.mts';
 import { signRecord, verifyRecordSignature } from './sign.mts';
 import { attestPhoto, attestPng, attestVideo } from './attest.mts';
@@ -129,7 +130,7 @@ const photo = await attestPhoto({
   context: { location: { lat: 37.7749, lon: -122.4194, accuracyM: 5 }, headingDeg: 90 } as any,
   identity: { author: 'PQ Test', organization: null },
   key,
-  pq: pqCapture,
+  pq: softwarePqSigner(pqCapture),
 });
 const media = photo.signedPhotoBytes!;
 const report = await verifyPhotoBytes(media);
@@ -342,13 +343,13 @@ const twoTokens = async (message: Uint8Array) => [
 // ---------- PNG + BMFF ----------
 console.log('— PNG + video carry the layer too —');
 const cleanPng = fs.readFileSync('/tmp/lab/clean.png');
-const png = await attestPng({ pngBytes: cleanPng, context: ctx, identity: { author: 'PQ Test', organization: null }, key, pq: pqCapture });
+const png = await attestPng({ pngBytes: cleanPng, context: ctx, identity: { author: 'PQ Test', organization: null }, key, pq: softwarePqSigner(pqCapture) });
 const pngReport = await verifyPhotoBytes(png.signedPngBytes);
 check('dual-signed PNG verifies INTACT with the PQ layer',
   pngReport.verdict === 'INTACT' && pngReport.c2pa?.pq?.record?.signatureValid === true,
   `${pngReport.verdict} ${JSON.stringify(pngReport.c2pa?.pq ?? null).slice(0, 100)}`);
 
-const video = await attestVideo({ videoUri: '/tmp/lab/clean.mp4', context: ctx, identity: { author: 'PQ Test', organization: null }, key, pq: pqCapture });
+const video = await attestVideo({ videoUri: '/tmp/lab/clean.mp4', context: ctx, identity: { author: 'PQ Test', organization: null }, key, pq: softwarePqSigner(pqCapture) });
 const videoReport = await verifyVideoBytes(video.signedVideoBytes!);
 check('dual-signed MP4 verifies INTACT with the PQ layer',
   videoReport.verdict === 'INTACT' && videoReport.c2pa?.pq?.record?.signatureValid === true,

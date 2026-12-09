@@ -20,6 +20,7 @@ import { startBarometerFeed } from '../src/sensors/context';
 import { getDeviceKey } from '../src/lib/deviceKey';
 import { ensureAttestation } from '../src/lib/appAttest';
 import { drainOtsQueue } from '../src/provenance/otsQueue';
+import { runArchiveAnchorPass } from '../src/lib/archiveAnchorStore';
 import { refreshBeacon, nextRefreshDelayMs } from '../src/lib/beacon';
 import { colors, useEffectiveScheme } from '../src/theme';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
@@ -62,6 +63,9 @@ export default function RootLayout() {
       // OpenTimestamps calendars while offline submit now; the recorded
       // queue delay becomes part of each record's evidence.
       void drainOtsQueue().catch(() => {});
+      // Archive re-anchoring: retry unconfirmed trees and anchor full
+      // records (both signatures) not yet in one. Deferred past startup.
+      setTimeout(() => void runArchiveAnchorPass(), 60_000);
       setReady(true);
     })();
   }, []);

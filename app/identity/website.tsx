@@ -187,6 +187,11 @@ export default function WebsiteScreen() {
             <KeyValueRow label="Website" value={cred.domain} />
             <KeyValueRow label="Devices listed" value={String(cred.memberCount)} />
             <KeyValueRow label="Last tested" value={new Date(cred.verifiedAt).toLocaleString()} />
+            {/* sourcekit-site/2: whether the site names this device's
+                post-quantum key. Listed, a capture missing that layer reads
+                as evidence on the seal row. */}
+            <KeyValueRow label="Post-quantum key" value={cred.pqFingerprint ? `Listed · ${cred.pqFingerprint.slice(0, 8)}…` : 'Not listed'} />
+            {cred.until ? <KeyValueRow label="Listed until" value={new Date(cred.until).toLocaleDateString()} /> : null}
             <Divider />
             <RowDetail>
               A website shows control of the address. It is not an identity check the way a

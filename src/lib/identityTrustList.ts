@@ -30,7 +30,8 @@
 
 import * as FileSystem from 'expo-file-system/legacy';
 import { sha256 } from '@noble/hashes/sha256';
-import { base64ToBytes, bytesToHex } from './bytes';
+import { base64ToBytes, bytesToHex, utf8ToBytes } from './bytes';
+import { readTlv } from './x509';
 
 const CACHE_FILE = `${FileSystem.documentDirectory}identity-anchors.json`;
 const FETCH_TIMEOUT_MS = 15_000;
@@ -44,6 +45,15 @@ export interface AnchorList {
   /** Shown to a person as the reason a certificate is recognized. */
   name: string;
   url: string;
+  /**
+   * SHA-256 (lowercase hex) of list files known good when this release
+   * was made, computed from the published file, never typed by hand. A
+   * fetched file matching one is adopted at once. Optional: a list that
+   * matches none is not refused (that would break every device the day the
+   * publisher adds a newsroom), it goes through the change rule in
+   * decideAnchorUpdate instead.
+   */
+  expectedSha256?: readonly string[];
 }
 
 export const ANCHOR_LISTS: AnchorList[] = [
@@ -71,7 +81,27 @@ interface AnchorCache {
   listId: string;
   fetchedAt: string;
   fingerprints: string[];
+  /** SHA-256 of the list file these fingerprints came from (absent in caches written before 0.26). */
+  listSha256?: string;
+  /** A fetched list held back by decideAnchorUpdate, waiting to be seen again. */
+  pending?: PendingList | null;
 }
+
+interface PendingList {
+  listSha256: string;
+  fingerprints: string[];
+  firstSeenAt: string;
+}
+
+/** Bounds on a list file. The IPTC list carries tens of anchors. */
+const MAX_LIST_BYTES = 2 * 1024 * 1024;
+const MAX_ANCHORS = 1000;
+/**
+ * How long a list that adds anchors must keep being served before it is
+ * adopted. One interception, or one bad push, does not outlast a day of
+ * re-fetches; a real publisher update does.
+ */
+export const ANCHOR_HOLD_MS = 24 * 60 * 60 * 1000;
 
 let cached: AnchorCache[] | null = null;
 
@@ -87,7 +117,8 @@ async function readCache(): Promise<AnchorCache[]> {
             !!e &&
             typeof (e as AnchorCache).listId === 'string' &&
             typeof (e as AnchorCache).fetchedAt === 'string' &&
-            Array.isArray((e as AnchorCache).fingerprints),
+            Array.isArray((e as AnchorCache).fingerprints) &&
+            (e as AnchorCache).fingerprints.every((f) => typeof f === 'string'),
         );
         return cached;
       }
@@ -120,6 +151,73 @@ export interface AnchorListState {
   count: number;
   /** ISO-8601, or null when the list has never been fetched on this device. */
   fetchedAt: string | null;
+  /**
+   * SHA-256 of the list file in use, lowercase hex, or null when none is
+   * held (or the cache predates the field). Shown so a desk can compare it
+   * with the publisher's out of band.
+   */
+  listSha256: string | null;
+  /** When a newer list that adds anchors was first seen and is being held back; null when none is. */
+  pendingSince: string | null;
+}
+
+/**
+ * What to do with a freshly fetched list, given what the device holds.
+ * Pure, so it can be tested without a network or a file system.
+ *
+ *   adopt   use it now: the first list this device has seen; a list that
+ *           only removes anchors (fails toward self-asserted); a list whose
+ *           hash this release names; or the same file again at least
+ *           ANCHOR_HOLD_MS after it was first seen
+ *   hold    it ADDS anchors to a list already held: keep the old list and
+ *           remember this one, adopting it if it is still served a day on
+ *   same    byte-identical to the list in use
+ *
+ * Why additions wait: an added anchor is the only change that can turn a
+ * stranger's certificate into "recognized". TLS to trust.iptc.org already
+ * authenticates the server; the hold covers what TLS does not, a
+ * short-lived interception or a bad push, without ever refusing a real
+ * update. It does not defend against a publisher compromised for days; the
+ * exposed listSha256 is for that.
+ */
+export function decideAnchorUpdate(
+  current: { listSha256?: string; fingerprints: readonly string[]; pending?: PendingList | null } | null,
+  fetched: { listSha256: string; fingerprints: readonly string[] },
+  nowMs: number,
+  expectedSha256: readonly string[] = [],
+): 'adopt' | 'hold' | 'same' {
+  if (current?.listSha256 === fetched.listSha256) return 'same';
+  if (expectedSha256.includes(fetched.listSha256)) return 'adopt';
+  if (!current || current.fingerprints.length === 0) return 'adopt';
+  const held = new Set(current.fingerprints);
+  const adds = fetched.fingerprints.some((f) => !held.has(f));
+  if (!adds) return 'adopt';
+  const p = current.pending;
+  if (p && p.listSha256 === fetched.listSha256) {
+    const since = Date.parse(p.firstSeenAt);
+    if (Number.isFinite(since) && nowMs - since >= ANCHOR_HOLD_MS) return 'adopt';
+  }
+  return 'hold';
+}
+
+/**
+ * Parses a fetched list into unique fingerprints, refusing what cannot be
+ * a real anchor list: oversized, no certificates, more than MAX_ANCHORS, or
+ * a block that is not a single DER SEQUENCE. Throws with a plain reason.
+ */
+export function parseAnchorList(name: string, text: string): { listSha256: string; fingerprints: string[] } {
+  const bytes = utf8ToBytes(text);
+  if (bytes.length > MAX_LIST_BYTES) throw new Error(`${name} is larger than any anchor list should be; kept the list already held.`);
+  const ders = pemBundleToDer(text);
+  if (ders.length === 0) throw new Error(`${name} returned no certificates.`);
+  if (ders.length > MAX_ANCHORS) throw new Error(`${name} returned ${ders.length} certificates, more than any anchor list should; kept the list already held.`);
+  for (const d of ders) {
+    let ok = false;
+    try { const t = readTlv(d, 0); ok = t.tag === 0x30 && t.next === d.length; } catch { ok = false; }
+    if (!ok) throw new Error(`${name} contains a block that is not a certificate; kept the list already held.`);
+  }
+  const fingerprints = [...new Set(ders.map((d) => bytesToHex(sha256(d))))];
+  return { listSha256: bytesToHex(sha256(bytes)), fingerprints };
 }
 
 /** What Settings shows: which lists are carried, and how old each one is. */
@@ -132,23 +230,31 @@ export async function identityAnchorState(): Promise<AnchorListState[]> {
       list,
       count: (hit?.fingerprints.length ?? 0) + pinned,
       fetchedAt: hit?.fetchedAt ?? null,
+      listSha256: hit?.listSha256 ?? null,
+      pendingSince: hit?.pending?.firstSeenAt ?? null,
     };
   });
 }
 
 /**
- * Fetches a published anchor list and caches the fingerprints it yields.
- * Returns how many anchors the list carried. Throws with a plain-English
- * reason, so the button that calls it can say what went wrong.
+ * Fetches a published anchor list and caches the fingerprints it yields,
+ * subject to decideAnchorUpdate. Returns what the device now holds (which
+ * is the previous list when the new one is held back; pendingSince says
+ * so). Throws with a plain-English reason, so the button that calls it can
+ * say what went wrong. `fetchFn` is injectable for tests.
  */
-export async function refreshIdentityAnchors(listId = 'iptc-publishers'): Promise<AnchorListState> {
+export async function refreshIdentityAnchors(
+  listId = 'iptc-publishers',
+  fetchFn: typeof fetch = fetch,
+  nowMs: number = Date.now(),
+): Promise<AnchorListState> {
   const list = ANCHOR_LISTS.find((l) => l.id === listId);
   if (!list) throw new Error(`No anchor list called ${listId}.`);
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
   let text: string;
   try {
-    const res = await fetch(list.url, { signal: ctrl.signal });
+    const res = await fetchFn(list.url, { signal: ctrl.signal });
     if (!res.ok) throw new Error(`${list.name} answered HTTP ${res.status}.`);
     text = await res.text();
   } catch (e) {
@@ -159,18 +265,85 @@ export async function refreshIdentityAnchors(listId = 'iptc-publishers'): Promis
   } finally {
     clearTimeout(timer);
   }
-  const ders = pemBundleToDer(text);
-  if (ders.length === 0) throw new Error(`${list.name} returned no certificates.`);
-  const entry: AnchorCache = {
-    listId: list.id,
-    fetchedAt: new Date().toISOString(),
-    fingerprints: ders.map((d) => bytesToHex(sha256(d))),
-  };
-  const entries = (await readCache()).filter((e) => e.listId !== list.id);
+  const fetched = parseAnchorList(list.name, text);
+  const all = await readCache();
+  const current = all.find((e) => e.listId === list.id) ?? null;
+  const nowIso = new Date(nowMs).toISOString();
+  const decision = decideAnchorUpdate(current, fetched, nowMs, list.expectedSha256);
+  let entry: AnchorCache;
+  if (decision === 'adopt') {
+    entry = { listId: list.id, fetchedAt: nowIso, fingerprints: fetched.fingerprints, listSha256: fetched.listSha256, pending: null };
+  } else if (decision === 'same') {
+    entry = { ...current!, fetchedAt: nowIso, pending: null };
+  } else {
+    // Held: the list in use stays. refreshDue checks back once the hold
+    // has run, not on every open.
+    const keep = current!.pending?.listSha256 === fetched.listSha256 ? current!.pending! : null;
+    entry = {
+      ...current!,
+      fetchedAt: nowIso,
+      pending: keep ?? { listSha256: fetched.listSha256, fingerprints: fetched.fingerprints, firstSeenAt: nowIso },
+    };
+  }
+  const entries = all.filter((e) => e.listId !== list.id);
   entries.push(entry);
   cached = entries;
   await FileSystem.writeAsStringAsync(CACHE_FILE, JSON.stringify(entries));
-  return { list, count: entry.fingerprints.length, fetchedAt: entry.fetchedAt };
+  return {
+    list,
+    count: entry.fingerprints.length,
+    fetchedAt: entry.fetchedAt,
+    listSha256: entry.listSha256 ?? null,
+    pendingSince: entry.pending?.firstSeenAt ?? null,
+  };
+}
+
+const defaultWhen = (iso: string): string => {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime())
+    ? iso
+    : d.toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+};
+const HOLD_HOURS = Math.round(ANCHOR_HOLD_MS / 3_600_000);
+
+/**
+ * The alert after a manual list refresh. Names the list in use and, when a
+ * newer list that adds anchors is being held back (refreshIdentityAnchors),
+ * says so: otherwise "updated" would read as "the new anchors apply now".
+ */
+export function anchorListUpdatedMessage(state: AnchorListState, when: (iso: string) => string = defaultWhen): string {
+  const base = `${state.list.name}: ${state.count} anchors in use.`;
+  if (!state.pendingSince) return base;
+  return `${base} A newer list that adds anchors arrived ${when(state.pendingSince)}. It is held for ${HOLD_HOURS} hours and used only if the same file is still being served then.`;
+}
+
+/**
+ * One small line per list for the certificate screen: what is in use, and
+ * its SHA-256, so a desk can compare it with the publisher's out of band.
+ */
+export function anchorListDetailLine(state: AnchorListState, when: (iso: string) => string = defaultWhen): string {
+  if (!state.fetchedAt) return `${state.list.name}: not fetched on this device yet.`;
+  const parts = [`${state.list.name}: ${state.count} anchors`];
+  if (state.listSha256) parts.push(`list SHA-256 ${state.listSha256}`);
+  if (state.pendingSince) {
+    const until = new Date(Date.parse(state.pendingSince) + ANCHOR_HOLD_MS);
+    parts.push(`a newer list is held until ${Number.isNaN(until.getTime()) ? 'a day after it arrived' : when(until.toISOString())}`);
+  }
+  return `${parts.join(' · ')}.`;
+}
+
+/**
+ * Whether ensureIdentityAnchors should fetch: never fetched, over a week
+ * old, or holding a pending list that is now old enough to be confirmed.
+ */
+export function refreshDue(state: Pick<AnchorListState, 'fetchedAt' | 'pendingSince'>, nowMs: number): boolean {
+  const age = state.fetchedAt ? nowMs - Date.parse(state.fetchedAt) : Infinity;
+  if (!(age < STALE_AFTER_MS)) return true;
+  if (state.pendingSince) {
+    const held = nowMs - Date.parse(state.pendingSince);
+    if (!(held < ANCHOR_HOLD_MS)) return true;
+  }
+  return false;
 }
 
 /**
@@ -216,8 +389,7 @@ export async function ensureIdentityAnchors(): Promise<AnchorListState[]> {
   const current = await identityAnchorState();
   await Promise.all(
     current.map(async (state) => {
-      const age = state.fetchedAt ? now - Date.parse(state.fetchedAt) : Infinity;
-      if (age < STALE_AFTER_MS) return;
+      if (!refreshDue(state, now)) return;
       try {
         await refreshIdentityAnchors(state.list.id);
       } catch {

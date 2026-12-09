@@ -65,7 +65,8 @@ import { manifestSecondaryFrames } from '../../src/components/forensic/manifestF
 import { SealStrip } from '../../src/components/detail/DetailKit';
 import { DetailBody, deriveStrip } from '../../src/components/detail/DetailBody';
 import { getSiteCredential } from '../../src/lib/siteCredential';
-import { deriveSeal, deriveSignerIdentity, deriveTime, derivePlace, deriveEdits, type ReportView, type SignerView } from '../../src/components/detail/derive';
+import { deriveSeal, deriveSignerIdentity, deriveTime, derivePlace, deriveEdits, siteAnchorFor, type ReportView, type SignerView } from '../../src/components/detail/derive';
+import { beaconState, isValidTip } from '../../src/lib/beacon';
 import { upgradePendingOts } from '../../src/provenance/otsQueue';
 import { recordToSidecarJson, deidentifyPhoto, deidentifyPhotoToPng, deidentifyBmff } from '../../src/provenance/attest';
 import { extractC2paStoreBmff } from '../../archive/handrolled-verifier/bmff';
@@ -83,7 +84,7 @@ import {
 } from '../../src/provenance/manifest';
 import { sha256Hex, payloadDigest } from '../../src/lib/sign';
 import { verifyOtsReceipt } from '../../src/lib/ots';
-import { fetchBlockHeader } from '../../src/lib/otsClient';
+import { fetchVerifiedBlockHeader } from '../../src/lib/otsClient';
 import { transcriptToSrt, transcriptToTxt } from '../../src/lib/transcript';
 import { getDeviceKey } from '../../src/lib/deviceKey';
 import { writeFileBytes, readFileBytes } from '../../src/lib/fileHash';
@@ -98,7 +99,7 @@ const W = Dimensions.get('window').width;
  * details share the muted warm clay, matching the camera HUD's signer and
  * location chips (app/(tabs)/index.tsx); the pure blue and pure yellow are
  * gone. Verdict semantics are unchanged: green is earned twice (INTACT and
- * a roster vouch), red is reserved for proven tamper, absence of proof is
+ * an outside vouch), red is reserved for proven tamper, absence of proof is
  * neutral gray — never red, never alarming.
  */
 const HUD = {
@@ -329,7 +330,6 @@ function SummaryLine({ record, report, signerTrust }: {
   // attached. Say that, not the act.
   else if (identity === 'redacted') signer = 'Sealed anonymously';
   else if (signerTrust.tier === 'this-device') signer = 'Sealed by this phone';
-  else if (signerTrust.tier === 'roster' && signerTrust.roster) signer = `Sealed by ${signerTrust.roster.roster.newsroom}`;
   else if (signerTrust.tier === 'org' && signerTrust.org) signer = `Sealed under ${signerTrust.org.subject}`;
   else signer = 'Sealed by an unnamed signer';
 
@@ -577,8 +577,8 @@ export default function AssetScreen() {
   }, [id]);
 
   // Signer trust resolves against anchors OUTSIDE the file (this device →
-  // newsroom roster → org chain), membership at the verified signing time
-  // only — the same rule the Inspect tab applies.
+  // org chain), at the verified signing time only — the same rule the
+  // Inspect tab applies.
   const signerFp = report?.c2pa?.signerFingerprint ?? report?.record?.signer?.fingerprint ?? null;
   const verifiedAtMs = report?.c2pa?.timestamps.earliestTrustedUtc
     ? Date.parse(report.c2pa.timestamps.earliestTrustedUtc)
@@ -604,8 +604,8 @@ export default function AssetScreen() {
    * SELF-RECOGNIZED (this device recognizing its own key), the ladder gets
    * the unidentified floor with this device's collection history stated as
    * what it is — local history, not vouching. Other devices cannot
-   * recognize this signer; only an org credential or a roster/trust-list
-   * vouch lights the identified rung.
+   * recognize this signer; only an org credential or a trust-list vouch
+   * lights the identified rung.
    */
   const [localHand, setLocalHand] = useState<{ priorCaptures: number; firstSeen: string } | null>(null);
   useEffect(() => {
@@ -626,47 +626,99 @@ export default function AssetScreen() {
   }, [signerFp, signerTrust.tier]);
 
   /**
-   * Ledger time: the Bitcoin anchor's block-header check is fetched
-   * AUTOMATICALLY when a network path exists — never behind a tap. Offline,
-   * the anchor is shown with the binding honestly unchecked ("confirmation
-   * not fetched"). Receipts are verified against the record's payload digest;
-   * ledger time stays strictly separate from RFC 3161 authority time. The
-   * fetch is one 80-byte block header from a public Esplora API — the event
-   * is disclosed in the Inspect tab's field guide, never hidden.
+   * Ledger time: OpenTimestamps receipts travel inside the record, outside
+   * the signed payload, so each is verified against the record's payload
+   * digest. Ledger time stays strictly separate from RFC 3161 authority time.
+   *
+   * Opening an exhibit evaluates the receipts offline and sends nothing. The
+   * block-header lookup that completes the binding (and checks the beacon)
+   * names block heights, which date the capture to within ~10 minutes, so
+   * it runs only from the tap on the Bitcoin blocks card below, as on
+   * Inspect (docs/NETWORK.md row 6).
    */
   const [otsView, setOtsView] = useState<OtsView | null>(null);
+  // Display hash per height, filled only from headers that passed
+  // fetchVerifiedBlockHeader. beacon.beaconState reads it.
+  const [verifiedBlockHashes, setVerifiedBlockHashes] = useState<Record<number, string>>({});
+  const [chainCheck, setChainCheck] = useState<'idle' | 'loading' | 'done' | 'offline' | 'disagree'>('idle');
+  // Bumped on every new record so a tap still in flight for the previous
+  // record never writes its headers onto this one.
+  const chainCheckGen = useRef(0);
+  // The confirmed receipt the tap binds against, from the offline pass.
+  const otsConfirmedRef = useRef<{ receipt: Uint8Array; digest: Uint8Array; height: number; heights: number[] } | null>(null);
   useEffect(() => {
-    let cancelled = false;
+    chainCheckGen.current += 1;
+    otsConfirmedRef.current = null;
+    setChainCheck('idle');
+    setVerifiedBlockHashes({});
     const rec = record ?? null;
     const ots = rec?.ots ?? null;
     if (!rec || !ots) { setOtsView(null); return; }
-    (async () => {
-      const digest = payloadDigest(rec);
-      if (ots.digestHex !== bytesToHex(digest)) { if (!cancelled) setOtsView({ state: 'mismatch' }); return; }
-      const results = ots.submissions.map((s) => {
-        try { return { s, v: verifyOtsReceipt(base64ToBytes(s.receipt), digest) }; }
-        catch { return { s, v: null }; }
-      });
-      if (results.some((r) => !r.v || !r.v.receiptValid)) { if (!cancelled) setOtsView({ state: 'invalid' }); return; }
-      const delay = ots.submissions.find((s) => s.queueDelayMs !== undefined)?.queueDelayMs;
-      const conf = results.find((r) => r.s.state === 'confirmed');
-      if (!conf) { if (!cancelled) setOtsView({ state: 'pending', queueDelayMs: delay }); return; }
-      const height = conf.s.blockHeight;
-      if (!height) { if (!cancelled) setOtsView({ state: 'confirmed', binding: 'unchecked', queueDelayMs: delay }); return; }
-      // Completing the binding requires the block header — network. Fetched
-      // automatically; offline the anchor shows with the binding unchecked.
-      const header = await fetchBlockHeader(height).catch(() => null);
-      if (cancelled) return;
-      if (!header) { setOtsView({ state: 'confirmed', height, binding: 'unchecked', queueDelayMs: delay }); return; }
-      const bound = verifyOtsReceipt(base64ToBytes(conf.s.receipt), digest, header);
-      setOtsView({
-        state: 'confirmed', height,
-        binding: bound.blockBindingValid === true ? 'verified' : 'failed',
-        queueDelayMs: delay,
-      });
-    })();
-    return () => { cancelled = true; };
+    const digest = payloadDigest(rec);
+    if (ots.digestHex !== bytesToHex(digest)) { setOtsView({ state: 'mismatch' }); return; }
+    const results = ots.submissions.map((s) => {
+      try { const raw = base64ToBytes(s.receipt); return { s, raw, v: verifyOtsReceipt(raw, digest) }; }
+      catch { return { s, raw: null, v: null }; }
+    });
+    if (results.some((r) => !r.v || !r.v.receiptValid)) { setOtsView({ state: 'invalid' }); return; }
+    const delay = ots.submissions.find((s) => s.queueDelayMs !== undefined)?.queueDelayMs;
+    // The height comes from the receipt's own Bitcoin attestation, the one
+    // the binding check tests. The submission's blockHeight field sits
+    // outside the signature and is only a cached copy of it.
+    const confirmed = results.filter((r) => r.v!.state === 'confirmed' && r.v!.blockHeight !== null);
+    if (confirmed.length === 0) {
+      const anyConfirmed = results.some((r) => r.v!.state === 'confirmed');
+      setOtsView(anyConfirmed ? { state: 'confirmed', binding: 'unchecked', queueDelayMs: delay } : { state: 'pending', queueDelayMs: delay });
+      return;
+    }
+    const conf = confirmed[0];
+    const height = conf.v!.blockHeight!;
+    otsConfirmedRef.current = {
+      receipt: conf.raw!,
+      digest,
+      height,
+      heights: [...new Set(confirmed.map((r) => r.v!.blockHeight!))],
+    };
+    setOtsView({ state: 'confirmed', height, binding: 'unchecked', queueDelayMs: delay });
   }, [record]);
+
+  /**
+   * The tap. Fetches the anchor block(s) and the beacon block from two
+   * independent explorers; a header is used only when both name the same
+   * hash and it passes the hash and proof-of-work checks. Anything less
+   * leaves the binding unchecked, never verified.
+   */
+  const checkBlocks = async () => {
+    const gen = chainCheckGen.current;
+    const conf = otsConfirmedRef.current;
+    const beacon = record?.beacon ?? null;
+    const heights = [...new Set([
+      ...(conf?.heights ?? []),
+      ...(beacon && isValidTip(beacon.blockHash, beacon.blockHeight) ? [beacon.blockHeight] : []),
+    ])];
+    if (heights.length === 0) return;
+    setChainCheck('loading');
+    const fetched = await Promise.all(heights.map((h) => fetchVerifiedBlockHeader(h).catch(() => null)));
+    if (gen !== chainCheckGen.current) return;
+    const headers: Record<number, Uint8Array> = {};
+    const hashes: Record<number, string> = {};
+    let unreachable = false;
+    let disagree = false;
+    for (const r of fetched) {
+      if (r?.ok) { headers[r.height] = r.header; hashes[r.height] = r.hashHex; }
+      else if (!r || r.reason === 'unreachable') unreachable = true;
+      else disagree = true;
+    }
+    setVerifiedBlockHashes(hashes);
+    if (conf) {
+      const header = headers[conf.height] ?? null;
+      if (header) {
+        const bound = verifyOtsReceipt(conf.receipt, conf.digest, header);
+        setOtsView((prev) => (prev ? { ...prev, binding: bound.blockBindingValid === true ? 'verified' : 'failed' } : prev));
+      }
+    }
+    setChainCheck(disagree ? 'disagree' : unreachable && Object.keys(hashes).length === 0 ? 'offline' : 'done');
+  };
 
   /**
    * The plain cache is shredded on lock/background — and iOS can purge
@@ -925,28 +977,41 @@ export default function AssetScreen() {
    * a stranger's website, and a reader screen does not reach out over the
    * network to decide what a label says.
    */
-  const [siteCred, setSiteCred] = useState<{ domain: string; fingerprint: string } | null>(null);
+  const [siteCred, setSiteCred] = useState<Awaited<ReturnType<typeof getSiteCredential>>>(null);
   useEffect(() => {
     let cancelled = false;
     void getSiteCredential().then((c) => {
-      if (!cancelled) setSiteCred(c ? { domain: c.domain, fingerprint: c.fingerprint } : null);
+      if (!cancelled) setSiteCred(c);
     }).catch(() => {});
     return () => { cancelled = true; };
   }, []);
-  const siteForSigner =
-    siteCred && record?.signer.fingerprint === siteCred.fingerprint ? { domain: siteCred.domain } : null;
+  const reportView = report as unknown as ReportView | null;
+  // Matched on the key that signed the FILE as well as the record's label
+  // (derive.ts siteAnchorFor), and carrying the listing's PQ fingerprint
+  // and window for the seal and identity rows.
+  const siteForSigner = useMemo(() => siteAnchorFor(siteCred, record, reportView), [siteCred, record, reportView]);
+  // The beacon counts as a bound only once a verified header says so
+  // (beacon.ts beaconState); until the chain tap, it reads as a claim. The
+  // anchor height joins the check only when the receipt's binding verified.
+  const beaconCheck = record?.beacon
+    ? beaconState(
+        record.beacon,
+        verifiedBlockHashes,
+        otsView?.state === 'confirmed' && otsView.binding === 'verified' ? otsView.height ?? null : null,
+      )
+    : null;
 
   // The strip on the hero: the picture is this screen's, so the strip is too.
   const stripState = useMemo(() => {
     if (!record) return null;
     return deriveStrip({
-      seal: deriveSeal(record, report as unknown as ReportView | null, signerTrust as unknown as SignerView),
-      time: deriveTime(record, report as unknown as ReportView | null, otsView && otsView.state === 'confirmed' ? { state: 'confirmed', height: otsView.height } : otsView ? { state: otsView.state } : null),
-      identity: deriveSignerIdentity(record, siteForSigner),
+      seal: deriveSeal(record, reportView, signerTrust as unknown as SignerView, null, siteForSigner),
+      time: deriveTime(record, reportView, otsView && otsView.state === 'confirmed' ? { state: 'confirmed', height: otsView.height, binding: otsView.binding ?? 'unchecked' } : otsView ? { state: otsView.state } : null, null, beaconCheck),
+      identity: deriveSignerIdentity(record, siteForSigner, null, reportView),
       foreign: null,
       edits: deriveEdits(manifest?.actions?.list),
     });
-  }, [record, report, signerTrust, otsView, siteForSigner, manifest]);
+  }, [record, reportView, signerTrust, otsView, siteForSigner, manifest, beaconCheck]);
 
 
   if (!entry) {
@@ -959,12 +1024,6 @@ export default function AssetScreen() {
 
   const ctx: SensorContext | undefined = record?.context;
   const loc = ctx?.location;
-  const identity = record?.identity;
-  const orgValue =
-    (identity && identity !== 'redacted' && identity.organization) ||
-    record?.orgCredential?.issuer ||
-    record?.orgCredential?.subject ||
-    null;
   return (
     <SafeAreaView style={styles.safe} edges={['top', 'bottom']}>
       <View style={styles.topBar}>
@@ -1096,9 +1155,10 @@ export default function AssetScreen() {
           <DetailBody
             record={record}
             manifest={manifest}
-            signerIdentity={deriveSignerIdentity(record, siteForSigner)}
-            seal={deriveSeal(record, report as unknown as ReportView | null, signerTrust as unknown as SignerView)}
-            time={deriveTime(record, report as unknown as ReportView | null, otsView && otsView.state === 'confirmed' ? { state: 'confirmed', height: otsView.height } : otsView ? { state: otsView.state } : null)}
+            report={reportView}
+            signerIdentity={deriveSignerIdentity(record, siteForSigner, null, reportView)}
+            seal={deriveSeal(record, reportView, signerTrust as unknown as SignerView, null, siteForSigner)}
+            time={deriveTime(record, reportView, otsView && otsView.state === 'confirmed' ? { state: 'confirmed', height: otsView.height, binding: otsView.binding ?? 'unchecked' } : otsView ? { state: otsView.state } : null, null, beaconCheck)}
             place={derivePlace(record)}
             kind={entry.kind}
             mediaUri={mediaUri}
@@ -1123,6 +1183,65 @@ export default function AssetScreen() {
             </Card>
           </View>
         )}
+
+        {/* Bitcoin blocks: the ledger anchor's block binding and the beacon
+            are checked against the chain only from this tap, as on Inspect.
+            Until then each reads as the record's claim. */}
+        {record && ((otsView?.state === 'confirmed' && otsView.height) || record.beacon) ? (() => {
+          const fmtH = (n: number) => `#${n.toLocaleString('en-US')}`;
+          const anchorHeight = otsView?.state === 'confirmed' ? otsView.height ?? null : null;
+          const lines: { text: string; color: string }[] = [];
+          if (anchorHeight) {
+            lines.push(
+              otsView?.binding === 'verified'
+                ? { text: `Receipt bound to block ${fmtH(anchorHeight)}`, color: colors.accent }
+                : otsView?.binding === 'failed'
+                  ? { text: `Receipt does not match block ${fmtH(anchorHeight)}`, color: colors.danger }
+                  : { text: `Receipt names block ${fmtH(anchorHeight)} · not checked`, color: colors.textDim },
+            );
+          }
+          if (record.beacon && beaconCheck) {
+            const n = fmtH(record.beacon.blockHeight);
+            lines.push(
+              beaconCheck === 'checked'
+                ? { text: `Beacon block ${n} matches the chain`, color: colors.accent }
+                : beaconCheck === 'contradicted'
+                  ? { text: `Beacon names block ${n} · the chain does not agree`, color: colors.danger }
+                  : { text: `Beacon names block ${n} · not checked`, color: colors.textDim },
+            );
+          }
+          const btn = {
+            marginTop: spacing.sm, borderWidth: 1, borderColor: colors.border, borderRadius: 10,
+            paddingVertical: 10, alignItems: 'center' as const,
+          };
+          const btnText = { color: colors.textDim, fontSize: fontSize.xs, fontWeight: '600' as const };
+          return (
+            <View style={{ backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, borderRadius: 14, padding: spacing.sm + 4, marginTop: spacing.sm, marginHorizontal: spacing.md }}>
+              <Text style={{ color: colors.text, fontSize: fontSize.sm, fontWeight: '700' }}>Bitcoin blocks</Text>
+              <Text style={{ color: colors.textDim, fontSize: fontSize.xs, lineHeight: 17, marginTop: 2 }}>
+                The blocks this file names, checked against the public chain.
+              </Text>
+              {lines.map((l) => (
+                <Text key={l.text} style={{ color: l.color, fontSize: fontSize.xs, marginTop: spacing.xs }}>{l.text}</Text>
+              ))}
+              {chainCheck === 'idle' ? (
+                <Pressable style={btn} onPress={() => void checkBlocks()} hitSlop={6}>
+                  <Text style={btnText}>Check the blocks · sends block numbers to mempool.space and blockstream.info</Text>
+                </Pressable>
+              ) : chainCheck === 'loading' ? (
+                <View style={btn}><ActivityIndicator color={colors.accent} size="small" /></View>
+              ) : chainCheck === 'offline' ? (
+                <Pressable style={btn} onPress={() => void checkBlocks()} hitSlop={6}>
+                  <Text style={btnText}>Network not available. Tap to retry</Text>
+                </Pressable>
+              ) : chainCheck === 'disagree' ? (
+                <Text style={{ color: colors.textDim, fontSize: fontSize.xs, marginTop: spacing.xs }}>
+                  The two block explorers disagreed, or a block failed its proof-of-work check. Left unchecked.
+                </Text>
+              ) : null}
+            </View>
+          );
+        })() : null}
       </ScrollView>
 
       {/* The four export bundles (0.15.0 Drop 2): Basic (private — withheld

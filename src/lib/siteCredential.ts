@@ -1,7 +1,7 @@
 // Source Kit 0.1.0 — "sourcekit-site/1". A website vouches for its own devices
 // Written with AI assistance. Verification: docs/PROVENANCE.md.
 /**
- * Website credential — "sourcekit-site/1".
+ * Website credential — "sourcekit-site/2" (reads /1).
  *
  * The certificate-free sibling of sourcekit-org/1. A person publishes one
  * static file on a domain they control:
@@ -9,16 +9,37 @@
  *   https://<domain>/.well-known/sourcekit-site.json
  *
  *   {
- *     "format": "sourcekit-site/1",
+ *     "format": "sourcekit-site/2",
  *     "organization": "Becky's Bakery",
  *     "members": [
  *       {
  *         "fingerprint": "<sha256-hex of the signing public key>",
  *         "label": "Becky's iPhone",
- *         "publicKey": "<base64 uncompressed P-256 point>"
+ *         "publicKey": "<base64 uncompressed P-256 point>",
+ *         "pqFingerprint": "<sha256-hex of the device's ML-DSA-65 public key>",
+ *         "since": "2026-01-01T00:00:00Z",
+ *         "until": "2026-12-31T00:00:00Z"
  *       }
  *     ]
  *   }
+ *
+ * /2 adds three optional member fields; a /1 file is a /2 file without them.
+ *   pqFingerprint  the post-quantum key that signs beside this P-256 key.
+ *                  Listed, it makes the PQ layer mandatory for this signer:
+ *                  a capture from this key with no PQ signature, a broken
+ *                  one, or one under another PQ key reads as evidence on
+ *                  the seal (src/components/detail/derive.ts derivePqSeal).
+ *                  The listing is what lets a post-quantum forger who can
+ *                  sign P-256 but not ML-DSA be told apart from a capture
+ *                  that legitimately carries no PQ layer.
+ *   since / until  the window the site vouches for this key. A lost phone is
+ *                  retired by setting `until` instead of deleting the line,
+ *                  so captures made before the loss keep their standing and
+ *                  later ones lose it. The window is judged against the best
+ *                  capture time the file offers (a pinned timestamp
+ *                  authority, else the phone's own clock, which a thief with
+ *                  the phone controls: `until` bounds honest captures, it
+ *                  cannot bound a forger's clock).
  *
  * Who vouches for what:
  *   - TLS vouches for the domain. There is no certificate authority in the
@@ -43,7 +64,13 @@ import { sha256 } from '@noble/hashes/sha256';
 import { base64ToBytes, bytesToHex } from './bytes';
 import { getDeviceKey } from './deviceKey';
 
-export const SITE_FORMAT = 'sourcekit-site/1';
+import { pqEnrollmentInfo } from './pqKeyStore';
+
+/** The format this build writes. */
+export const SITE_FORMAT = 'sourcekit-site/2';
+/** Every format this build reads. /1 is /2 without the optional fields. */
+export const SITE_FORMATS_READ = ['sourcekit-site/1', 'sourcekit-site/2'] as const;
+export type SiteFormat = (typeof SITE_FORMATS_READ)[number];
 export const SITE_WELL_KNOWN_PATH = '/.well-known/sourcekit-site.json';
 const FETCH_TIMEOUT_MS = 10_000;
 
@@ -59,10 +86,16 @@ export interface SiteMember {
   label?: string;
   /** Base64 uncompressed P-256 point. */
   publicKey: string;
+  /** sha256 hex of the ML-DSA-65 public key that signs beside this key (/2). */
+  pqFingerprint?: string;
+  /** ISO-8601. The site vouches for this key from this moment (/2). */
+  since?: string;
+  /** ISO-8601. The site stops vouching for this key at this moment (/2). */
+  until?: string;
 }
 
 export interface SiteDocument {
-  format: typeof SITE_FORMAT;
+  format: SiteFormat;
   organization: string;
   members: SiteMember[];
 }
@@ -76,6 +109,15 @@ export interface SiteCredential {
   memberCount: number;
   /** ISO-8601, device clock. */
   verifiedAt: string;
+  /**
+   * The PQ fingerprint the site lists for this device, as read at
+   * verifiedAt. The site's word, not this device's current PQ key: a reader
+   * holds captures to what the site published.
+   */
+  pqFingerprint?: string | null;
+  /** The listing's window for this device, as read at verifiedAt. */
+  since?: string | null;
+  until?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -106,6 +148,17 @@ function isMember(value: unknown): value is SiteMember {
   );
 }
 
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** An ISO-8601 instant Date.parse reads, or a thrown reason naming the member. */
+function readInstant(value: unknown, field: string, who: string): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(value) || !Number.isFinite(Date.parse(value))) {
+    throw new Error(`The "${field}" date listed for ${who} is not a date (use the form 2026-01-31T00:00:00Z).`);
+  }
+  return value;
+}
+
 /**
  * Parses and validates a document. Every member's fingerprint must be the
  * hash of its own published key: a mismatch means the file is inconsistent
@@ -119,9 +172,10 @@ export function parseSiteDocument(text: string): SiteDocument {
     throw new Error('That file is not valid JSON.');
   }
   const doc = raw as { format?: unknown; organization?: unknown; members?: unknown };
-  if (doc.format !== SITE_FORMAT) {
+  if (!SITE_FORMATS_READ.includes(doc.format as SiteFormat)) {
     throw new Error(`That file is not a ${SITE_FORMAT} document (found format: ${String(doc.format ?? 'none')}).`);
   }
+  const format = doc.format as SiteFormat;
   if (typeof doc.organization !== 'string' || doc.organization.trim() === '') {
     throw new Error('The file has no organization name.');
   }
@@ -140,9 +194,30 @@ export function parseSiteDocument(text: string): SiteDocument {
     if (fp !== expected) {
       throw new Error(`The fingerprint listed for ${m.label ?? fp.slice(0, 8)} does not match its own public key.`);
     }
-    parsed.push({ fingerprint: fp, label: m.label, publicKey: m.publicKey });
+    const member: SiteMember = { fingerprint: fp, label: m.label, publicKey: m.publicKey };
+    // /1 had no such fields; a /1 file carrying them is read as /1 wrote
+    // them, which is not at all, rather than guessed at.
+    if (format === 'sourcekit-site/2') {
+      const who = m.label ?? fp.slice(0, 8);
+      const x = m as unknown as { pqFingerprint?: unknown; since?: unknown; until?: unknown };
+      if (x.pqFingerprint !== undefined && x.pqFingerprint !== null) {
+        const pq = typeof x.pqFingerprint === 'string' ? x.pqFingerprint.trim().toLowerCase() : '';
+        // Only the hash is published, so only its shape can be checked here;
+        // a capture's committed ML-DSA key is what it is compared against.
+        if (!HEX64.test(pq)) throw new Error(`The post-quantum fingerprint listed for ${who} is not a SHA-256 hex digest.`);
+        member.pqFingerprint = pq;
+      }
+      const since = readInstant(x.since, 'since', who);
+      const until = readInstant(x.until, 'until', who);
+      if (since && until && Date.parse(since) > Date.parse(until)) {
+        throw new Error(`The dates listed for ${who} end before they begin.`);
+      }
+      if (since) member.since = since;
+      if (until) member.until = until;
+    }
+    parsed.push(member);
   }
-  return { format: SITE_FORMAT, organization: doc.organization.trim(), members: parsed };
+  return { format, organization: doc.organization.trim(), members: parsed };
 }
 
 /** The document text to publish. Pretty-printed: a person edits this by hand. */
@@ -164,10 +239,20 @@ export async function siteDocumentForThisDevice(
   existing: SiteDocument | null = null,
 ): Promise<SiteDocument> {
   const key = await getDeviceKey();
+  // Read-only: the PQ key is enrolled by the capture path, not here. A
+  // device with none yet publishes no PQ fingerprint, and a later
+  // regeneration adds it.
+  const pq = await pqEnrollmentInfo().catch(() => null);
+  const fingerprint = fingerprintForPublicKey(key.publicKeyBase64);
+  const previous = existing?.members.find((m) => m.fingerprint === fingerprint) ?? null;
   const mine: SiteMember = {
-    fingerprint: fingerprintForPublicKey(key.publicKeyBase64),
+    fingerprint,
     label: label.trim() || 'This iPhone',
     publicKey: key.publicKeyBase64,
+    ...(pq ? { pqFingerprint: pq.fingerprint.toLowerCase() } : {}),
+    // A window the owner already set for this key is theirs to keep.
+    ...(previous?.since ? { since: previous.since } : {}),
+    ...(previous?.until ? { until: previous.until } : {}),
   };
   const others = (existing?.members ?? []).filter((m) => m.fingerprint !== mine.fingerprint);
   return {
@@ -201,6 +286,11 @@ export async function fetchSiteDocument(domainInput: string): Promise<SiteDocume
       );
     }
     if (!res.ok) throw new Error(`${domain} answered HTTP ${res.status}.`);
+    // TLS is the whole of the evidence for this file, so a redirect that
+    // left HTTPS is refused rather than followed into plain text.
+    if (res.url && !res.url.startsWith('https://')) {
+      throw new Error(`${domain} redirected the file away from HTTPS, so it cannot be trusted.`);
+    }
     return parseSiteDocument(await res.text());
   } catch (e) {
     if (e instanceof Error && e.name === 'AbortError') {
@@ -219,6 +309,8 @@ export interface SiteTestResult {
   listed: boolean;
   memberCount: number;
   fingerprint: string;
+  /** This device's entry as published, when listed. */
+  member: SiteMember | null;
 }
 
 /** Fetches the document and reports whether THIS device is in it. */
@@ -227,12 +319,14 @@ export async function testSite(domainInput: string): Promise<SiteTestResult> {
   const doc = await fetchSiteDocument(domain);
   const key = await getDeviceKey();
   const fingerprint = fingerprintForPublicKey(key.publicKeyBase64);
+  const member = doc.members.find((m) => m.fingerprint === fingerprint) ?? null;
   return {
     domain,
     organization: doc.organization,
-    listed: doc.members.some((m) => m.fingerprint === fingerprint),
+    listed: !!member,
     memberCount: doc.members.length,
     fingerprint,
+    member,
   };
 }
 
@@ -268,6 +362,9 @@ export async function connectSite(domainInput: string): Promise<SiteCredential> 
     fingerprint: result.fingerprint,
     memberCount: result.memberCount,
     verifiedAt: new Date().toISOString(),
+    pqFingerprint: result.member?.pqFingerprint ?? null,
+    since: result.member?.since ?? null,
+    until: result.member?.until ?? null,
   };
   await SecureStore.setItemAsync(STORE_KEY, JSON.stringify(cred), OPTIONS);
   return cred;

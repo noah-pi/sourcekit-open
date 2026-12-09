@@ -26,6 +26,7 @@
  *     loses anything. Sealing resumes on unlock.
  */
 
+import { appDisclosureStore } from '../vault/disclosureStoreApp';
 import * as FileSystem from 'expo-file-system/legacy';
 import { attestPhoto, attestAudio, attestVideo, resolveDepthSealInput, resolveSecondarySealInput, type EvidenceEnabledSnapshot, type DepthCommitInput, type SecondaryCommitInput } from './attest';
 import type { CaptureEvidencePaths, SensorContext, StreamedChunksTrackId, TrackChunkMap } from './manifest';
@@ -44,9 +45,11 @@ import { sha256 } from '@noble/hashes/sha256';
 import type { ContextClaim } from '../disclosure/inventory';
 import { getDeviceKey } from '../lib/deviceKey';
 import { getOrCreatePqKey } from '../lib/pqKeyStore';
-import { assignmentCert, getAssignmentKey } from '../lib/assignmentKeys';
+import { assignmentCert, getAssignmentKey, getAssignmentPqKey } from '../lib/assignmentKeys';
+import { selectCapturePqSigner } from '../lib/pqSigner';
 import { collectIntegritySignals } from '../lib/integrity';
 import { anchorRecordWithOts, drainOtsQueue } from './otsQueue';
+import { scheduleArchiveAnchorPass } from '../lib/archiveAnchorStore';
 import { currentBeacon } from '../lib/beacon';
 import { useStore } from '../store/useStore';
 import { writeFileBytes, readFileBytes, hashFileSha256 } from '../lib/fileHash';
@@ -555,34 +558,11 @@ export async function resumeSealQueue(): Promise<void> {
 
 const DISC_DIR = `${FileSystem.documentDirectory}disclosure/`;
 
-function disclosureUri(itemId: string): string {
-  return `${DISC_DIR}${itemId}.json`;
-}
-
 /** The vault-sealed DisclosureStore the burn scheduler + open/export paths use. */
 export function vaultDisclosureStore(): DisclosureStore {
-  return {
-    async listIds(): Promise<string[]> {
-      try {
-        const files = await FileSystem.readDirectoryAsync(DISC_DIR);
-        return files.filter((f) => f.endsWith('.json')).map((f) => f.slice(0, -'.json'.length));
-      } catch {
-        return [];
-      }
-    },
-    async load(itemId: string): Promise<DisclosureItemState | null> {
-      try {
-        const bytes = await readFileBytes(disclosureUri(itemId));
-        return await unsealVaultJson<DisclosureItemState>(bytes);
-      } catch {
-        return null;
-      }
-    },
-    async save(state: DisclosureItemState): Promise<void> {
-      await FileSystem.makeDirectoryAsync(DISC_DIR, { intermediates: true }).catch(() => {});
-      await writeFileBytes(disclosureUri(state.itemId), await sealVaultJson(state));
-    },
-  };
+  // Per-item disclosure keys (crypto-shredding burn): src/vault/disclosureStore.ts.
+  // The old vault-key-only store cannot read v2 files, so it is gone entirely.
+  return appDisclosureStore();
 }
 
 /**
@@ -872,6 +852,9 @@ async function maybeAnchorOts(recordId: string, record: import('./manifest').Att
   if (!otsEnabled) return;
   await anchorRecordWithOts(recordId, record);
   void drainOtsQueue().catch(() => {});
+  // The full record (both signatures) joins the next archive tree, a
+  // jittered few minutes from now (src/lib/archiveAnchorStore.ts).
+  scheduleArchiveAnchorPass();
 }
 
 /**
@@ -912,12 +895,16 @@ async function pump(): Promise<void> {
         const assignmentLabel = job.assignmentLabel?.trim() ? job.assignmentLabel.trim() : null;
         const key = assignmentLabel ? await getAssignmentKey(assignmentLabel) : await getDeviceKey();
         const certChainOverride = assignmentLabel ? [await assignmentCert(key)] : undefined;
-        // PQ dual-signature layer: every device-identity capture
-        // dual-signs. ASSIGNMENT MODE DELIBERATELY OMITS IT — a long-lived
-        // per-device key would re-link captures that exist to be unlinkable,
-        // exactly like the device P-256 key would. Software key, signs
+        // PQ dual-signature layer: every capture dual-signs. Assignment
+        // captures sign with the assignment's OWN ML-DSA key (fresh per
+        // assignment, retired with its P-256 key), never the device PQ key,
+        // which would re-link captures that exist to be unlinkable. Signs
         // alongside, never instead; a failure here must never sink a capture.
-        const pq = assignmentLabel ? null : await getOrCreatePqKey().catch(() => null);
+        const pq = selectCapturePqSigner(
+          assignmentLabel,
+          assignmentLabel ? null : await getOrCreatePqKey().catch(() => null),
+          assignmentLabel ? await getAssignmentPqKey(assignmentLabel, key).catch(() => null) : null,
+        );
         // Device integrity signals — collected at seal time (seconds after
         // capture), signed into the record as a self-reported assertion.
         const integritySignals = await collectIntegritySignals().catch(() => null);

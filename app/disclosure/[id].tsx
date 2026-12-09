@@ -250,7 +250,11 @@ export default function DisclosureScreen() {
         <Button small tone="ghost" icon="chevron-back" label="Exhibit" onPress={() => router.back()} />
         {state ? (
           burned ? (
-            <Chip tone="bad" icon="flame" label="Proof material burned" />
+            <Chip
+              tone="bad"
+              icon="flame"
+              label={state.seedLost ? 'Disclosure key missing' : state.burnErasure === 'item-key-deleted' ? 'Disclosure key deleted' : 'Seed removed'}
+            />
           ) : (
             <Chip tone="info" icon="lock-closed" label="Seed intact · profiles open on demand" />
           )
@@ -374,7 +378,7 @@ export default function DisclosureScreen() {
               <View style={{ marginTop: spacing.sm }}>
                 <Button
                   icon="share-outline"
-                  label={burned ? 'Export unavailable (burned)' : `Export '${locRung !== null ? 'custom' : profile}' proof bundle`}
+                  label={burned ? (state.seedLost ? 'Export unavailable (key missing)' : 'Export unavailable (locked)') : `Export '${locRung !== null ? 'custom' : profile}' proof bundle`}
                   onPress={doExport}
                   loading={busy}
                   disabled={burned || (locRung === null && profile === 'custom' && customIds.size === 0) || (locRung !== null && selected.size === 0)}
@@ -466,7 +470,7 @@ export default function DisclosureScreen() {
                               <Text style={styles.claimNote}>
                                 Held: committed at capture, withheld in the '{profile}' bundle.
                                 Opening it takes a profile that selects it
-                                {burned ? ', and the seed is burned, so no profile ever will again' : ''}.
+                                {burned ? ', and this exhibit’s seed can no longer be opened, so no profile can select it now' : ''}.
                               </Text>
                             )}
                           </View>
