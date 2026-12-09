@@ -8,7 +8,8 @@
 
 import { Platform } from 'react-native';
 import { requireNativeModule } from 'expo-modules-core';
-import { base64ToBytes, bytesToBase64 } from './bytes';
+import { base64ToBytes, bytesToBase64, utf8ToBytes } from './bytes';
+import { PQ_CONTEXT_LABEL } from './pq';
 
 /**
  * The Keychain application tags of the two enclave keys, exactly as
@@ -56,6 +57,21 @@ interface SecureEnclaveNative {
   sealBioRelease(): void;
   /** Active runtime-instrumentation findings. */
   deviceIntegrity(): { debuggerAttached: boolean; injectedLibraries: string[] };
+  /*
+   * Secure Enclave ML-DSA-65 (CryptoKit SecureEnclave.MLDSA65, iOS 26+).
+   * Optional: absent on native builds that predate them, and the native side
+   * reports unavailable below iOS 26 or when built with an older SDK.
+   */
+  /** True when this OS and build can create an Enclave ML-DSA-65 key. */
+  pqIsAvailable?(): boolean;
+  /** base64 1952-byte FIPS 204 public key, or null when no key exists. Throws on a keychain error. */
+  pqGetPublicKey?(): string | null;
+  /** Creates a fresh Enclave ML-DSA-65 key (replacing any stored blob); returns base64 public key. */
+  pqGenerateKey?(): string;
+  /** ML-DSA-65 signature (base64) over the message; the context must be the record layer's. */
+  pqSign?(messageBase64: string, contextBase64: string): string;
+  /** Deletes the stored key blob (the Enclave key is unrecoverable after). */
+  pqDeleteKey?(): void;
 }
 
 let native: SecureEnclaveNative | null = null;
@@ -169,4 +185,61 @@ export function enclaveDeviceIntegrity(): { debuggerAttached: boolean; injectedL
   } catch {
     return null;
   }
+}
+
+/** What the native side reports about the Enclave ML-DSA key. */
+export type EnclavePqKeyRead =
+  | { kind: 'key'; publicKey: Uint8Array }
+  /** No key blob is stored. */
+  | { kind: 'none' }
+  /** The keychain or the Enclave could not answer (device locked, transient). Not "absent". */
+  | { kind: 'error'; reason: string };
+
+/** True when an Enclave-held ML-DSA-65 key can be used (iOS 26+, new native build). */
+export function enclavePqAvailable(): boolean {
+  try {
+    return native !== null && typeof native.pqIsAvailable === 'function' && native.pqIsAvailable();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The Enclave ML-DSA-65 public key. A keychain failure is reported as
+ * 'error', never as 'none': the key store treats 'none' as a lost key and
+ * enrolls a new identity, which a locked device must not trigger.
+ */
+export function enclavePqReadPublicKey(): EnclavePqKeyRead {
+  if (!native || typeof native.pqGetPublicKey !== 'function') return { kind: 'error', reason: 'Enclave ML-DSA unavailable on this build' };
+  try {
+    const b64 = native.pqGetPublicKey();
+    return b64 ? { kind: 'key', publicKey: base64ToBytes(b64) } : { kind: 'none' };
+  } catch (e) {
+    return { kind: 'error', reason: e instanceof Error ? e.message : String(e) };
+  }
+}
+
+/**
+ * Creates a FRESH Enclave ML-DSA-65 key, replacing any stored blob, and
+ * returns its public key. Throws when unsupported.
+ */
+export function enclavePqGenerateKey(): Uint8Array {
+  if (!native || typeof native.pqGenerateKey !== 'function') throw new Error('Enclave ML-DSA unavailable on this build');
+  return base64ToBytes(native.pqGenerateKey());
+}
+
+/**
+ * Enclave ML-DSA-65 signature over `message` under the record layer's
+ * FIPS 204 context (pq.ts PQ_CONTEXT_LABEL; the native side refuses any
+ * other context). Every result is re-verified with noble by pqSigner.ts.
+ */
+export function enclavePqSign(message: Uint8Array): Uint8Array {
+  if (!native || typeof native.pqSign !== 'function') throw new Error('Enclave ML-DSA unavailable on this build');
+  return base64ToBytes(native.pqSign(bytesToBase64(message), bytesToBase64(utf8ToBytes(PQ_CONTEXT_LABEL))));
+}
+
+export function enclavePqDeleteKey(): void {
+  try {
+    if (native && typeof native.pqDeleteKey === 'function') native.pqDeleteKey();
+  } catch { /* absent */ }
 }

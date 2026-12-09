@@ -385,9 +385,10 @@ export interface AttestationRecord {
   signature?: string;
   /** ML-DSA-65 PUBLIC KEY committed INSIDE the signed payload: the classical
       signature and the OTS anchor vouch for WHICH PQ key this device used at
-      capture — a post-P-256 forger cannot backdate that commitment. Software
-      key (the Secure Enclave cannot hold ML-DSA); custody labeled, never
-      implied. Honest limits: src/lib/pq.ts. */
+      capture — a post-P-256 forger cannot backdate that commitment. Custody
+      ('secure-enclave' on iOS 26+, else 'software') is committed in the
+      block, never implied. Assignment captures carry the assignment's own
+      PQ key. Honest limits: src/lib/pq.ts. */
   pqKey?: PqPublicKeyBlock | null;
   /** ML-DSA-65 signature over the same canonical payload `signature` signs —
       one commitment, two signatures. Excluded from the signed payload, like

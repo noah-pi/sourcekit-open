@@ -3,15 +3,13 @@
 /**
  * TrustProvider — pluggable trust anchors for verification. Anchors live
  * outside the file being verified; providers run in precedence order and the
- * first hit wins. Tiers: this-device / roster / org / trust-list / unknown.
+ * first hit wins. Tiers: this-device / org / trust-list / unknown.
  * Display keeps them distinct: unsigned renders neutral, valid-but-untrusted
  * does not render green. trust-list has no provider; the report lists it as
  * "not checked".
  */
 
-import type { RosterResolution } from './roster';
-
-export type TrustTier = 'this-device' | 'roster' | 'org' | 'trust-list' | 'unknown';
+export type TrustTier = 'this-device' | 'org' | 'trust-list' | 'unknown';
 
 /** Local capture history for a hand. Local only; not a trust anchor. */
 export interface LocalHandHistory {
@@ -23,8 +21,6 @@ export interface LocalHandHistory {
 
 export interface SignerTrust {
   tier: TrustTier;
-  /** Roster detail when tier === 'roster'. */
-  roster?: RosterResolution;
   /** Org credential detail when tier === 'org' (from the verified chain). */
   org?: { subject: string | null; issuer: string | null };
   /**
@@ -74,10 +70,7 @@ export function orgChainProvider(): TrustProvider {
   };
 }
 
-/**
- * Default provider chain, in precedence order. A roster provider, when a
- * desk tool supplies one, slots in between; this array is the seam.
- */
+/** Default provider chain, in precedence order; this array is the seam. */
 export function defaultTrustProviders(): TrustProvider[] {
   return [thisDeviceProvider(), orgChainProvider()];
 }

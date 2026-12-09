@@ -75,6 +75,8 @@ export const PINNED_TSAS: PinnedTsa[] = [
 /**
  * Returns the first pinned anchor matching ANY certificate fingerprint in a
  * token's chain (signer first), or null when the authority is unpinned.
+ * Meaningful only for a token rfc3161.verifyTimestampToken found valid: it
+ * requires the embedded set to be one verified chain led by the signer.
  */
 export function pinnedTsaFor(chainFingerprints: string[]): PinnedTsa | null {
   if (chainFingerprints.length === 0) return null;

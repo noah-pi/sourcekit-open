@@ -30,6 +30,7 @@ import { ManifestReel } from '../ManifestReel';
 import type { AttestationRecord } from '../../provenance/manifest';
 import type { C2paManifest } from '../../../archive/handrolled-verifier/c2pa';
 import { readForeignManifest } from '../../reader/foreign';
+import { manifestCertRows, type ReportView } from './derive';
 
 type Row = [label: string, value: string | null, by?: string];
 type Group = [name: string, rows: Row[]];
@@ -121,7 +122,7 @@ function foreignCatalog(manifest: C2paManifest): Group[] {
   ];
 }
 
-function catalog(record: AttestationRecord | null, manifest: C2paManifest | null): Group[] {
+function catalog(record: AttestationRecord | null, manifest: C2paManifest | null, report: ReportView | null): Group[] {
   if (!record) return manifest ? foreignCatalog(manifest) : [];
   const ctx = record.context ?? ({} as AttestationRecord['context']);
   const loc = ctx.location && typeof ctx.location === 'object' ? ctx.location : null;
@@ -163,7 +164,9 @@ function catalog(record: AttestationRecord | null, manifest: C2paManifest | null
       ['Platform', record.device.platform],
       ['Sealing engine', manifest ? (manifest.claimVersion === 2 ? 'c2pa-swift · claim v2' : 'Source Kit signer · claim v1') : null],
       ['Identity', ident?.author ?? (record.identity === 'redacted' ? 'Redacted by signer' : null)],
-      ['Organization', ident?.organization ?? record.orgCredential?.subject ?? null],
+      // The byline's organization, as the signer typed it. The certificate's
+      // own subject, when there is one, is under Signature.
+      ['Organization', ident?.organization ?? null],
     ]],
     ['Sensors', [
       ['Location', loc ? `${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}` : null, DEVICE_REPORTED],
@@ -190,7 +193,9 @@ function catalog(record: AttestationRecord | null, manifest: C2paManifest | null
     ['Signature', [
       ['Algorithm', `${record.signer.alg} · ${record.signer.curve}`],
       ['Key fingerprint', record.signer.fingerprint],
-      ['Certificate chain', record.orgCredential ? `Chains to ${record.orgCredential.issuer ?? 'an organization CA'}` : 'Self-signed device certificate'],
+      // From the verifier's reading of the signing certificate; the
+      // record's orgCredential mirror appears only as what the record says.
+      ...manifestCertRows(record, report),
       ['Post-quantum key', record.pqKey ? 'ML-DSA-65, committed in the signed payload' : null],
       ['Post-quantum signature', record.pqSignature ? 'Present' : null],
 
@@ -209,9 +214,11 @@ function catalog(record: AttestationRecord | null, manifest: C2paManifest | null
   ];
 }
 
-export function ManifestSheet({ record, manifest, visible, onClose }: {
+export function ManifestSheet({ record, manifest, report = null, visible, onClose }: {
   record: AttestationRecord | null;
   manifest: C2paManifest | null;
+  /** The verifier's report: the certificate rows read from it. */
+  report?: ReportView | null;
   visible: boolean;
   onClose: () => void;
 }) {
@@ -219,7 +226,7 @@ export function ManifestSheet({ record, manifest, visible, onClose }: {
   const [showAbsent, setShowAbsent] = useState(false);
   const [raw, setRaw] = useState(false);
 
-  const groups = useMemo(() => catalog(record, manifest), [record, manifest]);
+  const groups = useMemo(() => catalog(record, manifest, report), [record, manifest, report]);
   const absentCount = useMemo(
     () => groups.reduce((n, [, rows]) => n + rows.filter(([, v]) => v == null).length, 0),
     [groups],

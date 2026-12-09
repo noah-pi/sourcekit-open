@@ -16,17 +16,19 @@
 import { extractManifest, stripManifest, isJpeg } from './jpegApp11';
 import { recordFromManifestBytes } from '../../src/provenance/manifest';
 import { extractC2paStore, parseManifest, parseManifestChain, verifyManifest, timestampMessageForSignature, timestampMessageForClaim, bstr } from './c2pa';
-import { extractC2paStoreBmff, stripC2paFromBmff, isBmff, BmffUnsupported } from './bmff';
+import { extractC2paStoreBmff, stripC2paFromBmff, isBmff, BmffUnsupported, BmffAmbiguous } from './bmff';
 import { isPng, extractCaBx, stripCaBx } from './png';
 import { verifyRecordSignature } from '../../src/lib/sign';
-import type { PqLayerCheck } from '../../src/lib/pq';
+import { compareAppVersion, pqFingerprint, pqFingerprintFromCertExtensions, pqPublicBlockFrom, PQ_ALWAYS_SINCE_VERSION, type PqLayerCheck, type PqLayerName, type PqStatus } from '../../src/lib/pq';
+import { pinnedSignerFor } from '../../src/lib/signerTrustList';
+import { base64ToBytes } from '../../src/lib/bytes';
 import { isValidTip } from '../../src/lib/beacon';
 import { sha256Hex } from '../../src/lib/sign';
 import { isAttestationRecord, type AttestationRecord } from '../../src/provenance/manifest';
 import type { SignerTrust } from '../../src/lib/trustProvider';
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '../../src/lib/bytes';
-import { parseCertificate, verifyChain } from '../../src/lib/x509';
+import { parseCertificate, publicKeyFromCert, verifyChain } from '../../src/lib/x509';
 import { verifyTimestampToken } from '../../src/lib/rfc3161';
 import { pinnedTsaFor } from '../../src/lib/tsaTrustList';
 import { verifyAppAttestAssertion, type AppAttestVerification } from './verifyAppAttest';
@@ -91,6 +93,37 @@ export interface VerificationReport {
      * hardware anchor and must be labeled as such wherever it is displayed.
      */
     pq: { claim: PqLayerCheck | null; record: PqLayerCheck | null };
+    /**
+     * The signing certificate's names, read from the x5chain leaf the COSE
+     * signature was checked against. A record's `orgCredential` is a mirror
+     * the signer writes about itself; these are what the certificate says.
+     * `anchor` is a published C2PA trust-list entry the presented chain
+     * contains — meaningful only together with certChain.linksValid.
+     */
+    signerCert: {
+      subjectCN: string | null;
+      subjectOrg: string | null;
+      issuerCN: string | null;
+      issuerOrg: string | null;
+      serialHex: string;
+      anchor: { name: string } | null;
+      /**
+       * The ML-DSA-65 fingerprint the leaf binds in the Source Kit PQ
+       * extension (pq.ts OID_SOURCEKIT_PQ_KEY), or null. Meaningful only
+       * when the chain holds: then the issuer demands a PQ layer from this
+       * signer, and its absence is evidence (derive.ts derivePqSeal).
+       */
+      pqFingerprint: string | null;
+    } | null;
+    /**
+     * Whether the Source Kit record inside the manifest was signed by the
+     * same key as the manifest itself. Every Source Kit signer (device,
+     * assignment, de-identified ephemeral key) signs both with one key, so
+     * false means a record signed by someone else was carried into this
+     * file: its byline, place and time are not this signer's. Null when
+     * there is no record or the leaf key could not be read.
+     */
+    recordKeyMatchesLeaf: boolean | null;
     timestamps: {
       /** Tokens embedded (witness count claimed). */
       present: number;
@@ -141,6 +174,13 @@ export interface VerificationReport {
    * checksNotPerformed, never silently green.
    */
   signerTrust?: SignerTrust | null;
+  /**
+   * The post-quantum layer, classified once for every surface
+   * (src/lib/pq.ts PqStatus). Evidence beside the verdict, never an input to
+   * it: the verdict above is computed without reading this. Absent on
+   * reports that found no record or manifest to evaluate.
+   */
+  pqStatus?: PqStatus;
 }
 
 /**
@@ -258,16 +298,100 @@ export async function verifyPhotoBytes(bytes: Uint8Array, opts?: VerifyOptions):
       'media re-hashed and compared to the signed hash',
       ...pqPerformedLines(rec.pq),
     ],
-    checksNotPerformed: legacyNotPerformed,
+    checksNotPerformed: [...legacyNotPerformed, ...pqAbsentLines(pqStatusFor(null, rec.pq, false, record))],
     signerTrust: legacyTrust,
+    pqStatus: pqStatusFor(null, rec.pq, false, record),
   };
+}
+
+/**
+ * Classifies the PQ layer for display (PqStatus in src/lib/pq.ts).
+ *
+ * Read only from the checks above and from fields INSIDE the signed record,
+ * so nothing outside the classical signature can move a file from one
+ * state to another except by removing or replacing PQ bytes, which is the
+ * thing the tamper states exist to show.
+ *
+ * Tamper outranks everything: one stripped or invalid layer beside a valid
+ * one is still a file altered after signing.
+ */
+export function pqStatusFor(
+  claim: PqLayerCheck | null,
+  record: PqLayerCheck | null,
+  claimShouldCarryPq: boolean,
+  rec: AttestationRecord | null,
+): PqStatus {
+  // The claim layer counts when the record says it should be there, or
+  // when something is there anyway (a present entry is checked either way).
+  const layers: [PqLayerName, PqLayerCheck][] = [];
+  if (claim && (claimShouldCarryPq || claim.present)) layers.push(['claim', claim]);
+  if (record) layers.push(['record', record]);
+  // The fingerprint a reader can match against a published one: computed
+  // from the committed key, never the block's own label.
+  const block = rec ? pqPublicBlockFrom(rec.pqKey) : null;
+  const fingerprint = block ? pqFingerprint(block.publicKey) : null;
+  const pick = (f: (c: PqLayerCheck) => boolean) => layers.filter(([, c]) => f(c)).map(([n]) => n);
+
+  const stripped = pick((c) => c.keyCommitted && !c.present);
+  if (stripped.length > 0) return { state: 'stripped', layers: stripped, fingerprint };
+  const invalid = pick((c) => c.keyCommitted && c.present && !c.signatureValid);
+  if (invalid.length > 0) return { state: 'invalid', layers: invalid, fingerprint };
+  const verified = pick((c) => c.signatureValid);
+  if (verified.length > 0 && fingerprint && block) {
+    return { state: 'verified', layers: verified, fingerprint, custody: block.custody };
+  }
+  const unbound = pick((c) => c.present && !c.keyCommitted);
+  if (unbound.length > 0) return { state: 'unbound', layers: unbound };
+  return pqAbsence(rec);
+}
+
+/**
+ * Whether a record with no PQ layer is one Source Kit would have signed
+ * post-quantum. Every input is inside the signed payload. Three kinds of
+ * record leave it out by design and say so in fields a forger cannot add
+ * without the classical key: de-identified copies (a long-lived PQ key
+ * would re-link them), assignment-key captures from builds before each
+ * assignment had its own PQ key, and captures older than the PQ layer
+ * itself.
+ */
+function pqAbsence(rec: AttestationRecord | null): PqStatus {
+  if (!rec) return { state: 'absent', expected: false, why: 'no Source Kit record in this file' };
+  if (rec.deidentified) return { state: 'absent', expected: false, why: 'a de-identified copy, which leaves the post-quantum layer out by design' };
+  // Assignment captures carry the assignment's own PQ key from this build on;
+  // earlier builds left the layer out, and the record names no build
+  // boundary to tell the two apart, so absence here is never "expected".
+  if (rec.assignment) return { state: 'absent', expected: false, why: 'signed with an assignment key; builds before per-assignment post-quantum keys left this layer out' };
+  // A string, checked (audit fix 5, found by the fuzzer's record campaign):
+  // isAttestationRecord does not type app.version, and a number here threw
+  // in compareAppVersion — no verdict, UNREADABLE in the app.
+  const version = typeof rec.app?.version === 'string' ? rec.app.version : '';
+  const cmp = compareAppVersion(version, PQ_ALWAYS_SINCE_VERSION);
+  if (cmp === null) return { state: 'absent', expected: false, why: 'the record names no version this verifier can compare' };
+  if (cmp < 0) return { state: 'absent', expected: false, why: `made by ${rec.app.version}, before the post-quantum layer existed` };
+  return {
+    state: 'absent',
+    expected: true,
+    why: `made by ${rec.app.version}, which signs ordinary captures post-quantum; this one carries a classical signature only`,
+  };
+}
+
+/** The checksNotPerformed line for an absent layer; nothing for any other state. */
+function pqAbsentLines(status: PqStatus): string[] {
+  if (status.state !== 'absent') return [];
+  return [
+    status.expected
+      ? `post-quantum layer — none carried: ${status.why}. Not tamper evidence on its own (a capture whose PQ key was unavailable seals without one); a credential that lists this device's PQ key turns its absence into evidence`
+      : `post-quantum layer — none carried (${status.why})`,
+  ];
 }
 
 /** One honest line for a record-level PQ layer, in any path that has one. */
 function pqPerformedLines(pq: PqLayerCheck | null): string[] {
   if (!pq) return [];
   if (pq.present && pq.signatureValid) {
-    return ['post-quantum layer verified on the record (ML-DSA-65, SOFTWARE key — hedges a future P-256 break; NOT a hardware anchor)'];
+    return [pq.custody === 'secure-enclave'
+      ? 'post-quantum layer verified on the record (ML-DSA-65; the signed record declares a Secure Enclave key — hedges a future P-256 break)'
+      : 'post-quantum layer verified on the record (ML-DSA-65, SOFTWARE key — hedges a future P-256 break; NOT a hardware anchor)'];
   }
   if (pq.present) {
     return ['post-quantum layer on the record FAILED — the classical layer still stands; the PQ layer proves nothing here'];
@@ -300,6 +424,14 @@ export async function verifyVideoBytes(bytes: Uint8Array, opts?: VerifyOptions):
         checks: { ...noChecks, manifestFound: true },
         checksPerformed: [],
         checksNotPerformed: [`everything — the manifest uses a structure this build cannot verify (${e.message}). Not a broken file, not tamper: unchecked.`],
+      };
+    }
+    if (e instanceof BmffAmbiguous) {
+      return {
+        verdict: 'SIGNATURE_INVALID', record: null,
+        checks: { ...noChecks, manifestFound: true },
+        checksPerformed: [`the file carries more than one C2PA box (${e.message}) — which credentials it carries is ambiguous, and the extra box is not covered by any signature`],
+        checksNotPerformed: [],
       };
     }
     return { verdict: 'SIGNATURE_INVALID', record: null, checks: { ...noChecks, manifestFound: true }, ...NO_EXTRAS };
@@ -377,10 +509,9 @@ async function c2paReport(
   // use — a TDZ crash shipped in the first draft of this change.)
   const pqScope = telemetryRecord?.pqScope ?? 'claim+record';
   const claimShouldCarryPq = pqScope === 'claim+record';
+  const pqStatus = pqStatusFor(claimPq, recordPq, claimShouldCarryPq, telemetryRecord);
   if (!claimPq && !recordPq) {
-    notPerformed.push(
-      'post-quantum layer — none carried (capture predates 0.10.0, or a de-identified copy: deID omits the PQ layer, since the device\'s long-lived PQ key would re-link an anonymised copy)',
-    );
+    notPerformed.push(...pqAbsentLines(pqStatus));
   } else {
     const pqWhere = (claim: PqLayerCheck | null, record: PqLayerCheck | null): string =>
       [claim?.signatureValid ? 'COSE claim' : null, record?.signatureValid ? 'record' : null].filter(Boolean).join(' + ');
@@ -391,7 +522,10 @@ async function c2paReport(
     }
     if (claimPq?.signatureValid || recordPq?.signatureValid) {
       performed.push(
-        `post-quantum layer verified on the ${pqWhere(claimPq, recordPq)} (ML-DSA-65, SOFTWARE key — hedges a future P-256 break; NOT a second hardware anchor; key committed inside the signed payload)`,
+        // Custody as the signed block commits it (pq.ts PqCustody), never assumed.
+        (recordPq ?? claimPq)?.custody === 'secure-enclave'
+          ? `post-quantum layer verified on the ${pqWhere(claimPq, recordPq)} (ML-DSA-65; the signed record declares a Secure Enclave key — hedges a future P-256 break; key committed inside the signed payload)`
+          : `post-quantum layer verified on the ${pqWhere(claimPq, recordPq)} (ML-DSA-65, SOFTWARE key — hedges a future P-256 break; NOT a second hardware anchor; key committed inside the signed payload)`,
       );
     }
     if (claimPq && claimPq.present && !claimPq.signatureValid) {
@@ -433,13 +567,16 @@ async function c2paReport(
   // proof of a real camera.
   const di = telemetryRecord?.deviceIntegrity;
   if (di) {
+    // Shape-guarded (audit fix 5): isAttestationRecord does not check this
+    // block, and anyone can sign a record, so `deviceIntegrity: {}` threw
+    // out of the verifier here — no verdict, UNREADABLE in the app.
+    const jailbreaks = Array.isArray(di.jailbreakIndicators) ? di.jailbreakIndicators.length : 0;
+    const injected = Array.isArray(di.runtimeInstrumentation?.injectedLibraries) ? di.runtimeInstrumentation!.injectedLibraries.length : 0;
     const flags = [
       di.emulatorSuspected ? 'emulator suspected' : null,
-      di.jailbreakIndicators.length > 0 ? `${di.jailbreakIndicators.length} jailbreak indicator${di.jailbreakIndicators.length === 1 ? '' : 's'}` : null,
+      jailbreaks > 0 ? `${jailbreaks} jailbreak indicator${jailbreaks === 1 ? '' : 's'}` : null,
       di.runtimeInstrumentation?.debuggerAttached ? 'debugger attached' : null,
-      di.runtimeInstrumentation && di.runtimeInstrumentation.injectedLibraries.length > 0
-        ? `${di.runtimeInstrumentation.injectedLibraries.length} injected librar${di.runtimeInstrumentation.injectedLibraries.length === 1 ? 'y' : 'ies'}`
-        : null,
+      injected > 0 ? `${injected} injected librar${injected === 1 ? 'y' : 'ies'}` : null,
     ].filter(Boolean);
     performed.push(
       flags.length > 0
@@ -546,13 +683,52 @@ async function c2paReport(
   let signerPub: Uint8Array | null = null;
   let signerFingerprint: string | null = null;
   let certChain: { length: number; linksValid: boolean; reason: string | null; topSubject: string | null; checked: boolean };
+  let signerCert: NonNullable<VerificationReport['c2pa']>['signerCert'] = null;
   try {
     const leaf = parseCertificate(manifest.certDer);
     if (leaf.keyAlg.kind === 'ec') {
       signerPub = leaf.keyAlg.point;
       signerFingerprint = bytesToHex(sha256(signerPub));
     }
+    const pinned = pinnedSignerFor(manifest.certChain.map((c) => bytesToHex(sha256(c))));
+    signerCert = {
+      subjectCN: leaf.subjectCN,
+      subjectOrg: leaf.subjectOrg,
+      issuerCN: leaf.issuerCN,
+      issuerOrg: leaf.issuerOrg,
+      serialHex: bytesToHex(leaf.serial[0] === 0 && leaf.serial.length > 1 ? leaf.serial.subarray(1) : leaf.serial),
+      anchor: pinned ? { name: pinned.name } : null,
+      pqFingerprint: pqFingerprintFromCertExtensions(leaf.extensions),
+    };
   } catch { /* unparseable leaf — chain verdict below fails closed */ }
+  // The record's key is read from its own public key bytes, never from its
+  // fingerprint label: a label is a string the record's author chose.
+  //
+  // Audit fix 5 (F3): compared against the key that VERIFIED the COSE
+  // signature (the same light SPKI read verifyManifest uses), not the strict
+  // parser's leaf. Before, a leaf the strict parser refuses (an unsupported
+  // outer signature OID, a duplicated extension) or an RSA leaf left
+  // signerFingerprint null, the comparison never ran, recordKeyMatchesLeaf
+  // stayed null, and another person's genuine record carried into the file
+  // showed their byline with no "Key mismatch" — the UI only refuses weight
+  // on an explicit false. A record whose key is not the claim key is false.
+  let recordKeyMatchesLeaf: boolean | null = null;
+  if (telemetryRecord) {
+    const claimKey = publicKeyFromCert(manifest.certDer);
+    const claimKeyFp = claimKey?.kind === 'ec' ? bytesToHex(sha256(claimKey.point)) : null;
+    try {
+      const recordFp = bytesToHex(sha256(base64ToBytes(telemetryRecord.signer.publicKey)));
+      recordKeyMatchesLeaf = claimKeyFp !== null && recordFp === claimKeyFp &&
+        (signerFingerprint === null || recordFp === signerFingerprint);
+    } catch {
+      recordKeyMatchesLeaf = false;
+    }
+    performed.push(
+      recordKeyMatchesLeaf
+        ? 'the Source Kit record was signed by the same key that signed the manifest'
+        : 'the Source Kit record inside this manifest was signed by a DIFFERENT key from the one that signed the manifest — a record made by another signer was carried into this file; its byline, place and time are not this signer\'s',
+    );
+  }
   // "Verified signing time" = pinned-authority time only. An unpinned TSA's
   // genTime is displayed for context but never anchors chain validity,
   // App Attest validity, or roster membership.
@@ -730,6 +906,8 @@ async function c2paReport(
       certChain: certChain ?? null,
       appAttest,
       pq: { claim: claimPq, record: recordPq },
+      signerCert,
+      recordKeyMatchesLeaf,
       timestamps: {
         present: manifest.timestampTokens.length,
         valid: validTokens.length,
@@ -753,6 +931,7 @@ async function c2paReport(
     checksPerformed: performed,
     checksNotPerformed: notPerformed,
     signerTrust,
+    pqStatus,
   };
 }
 
@@ -810,8 +989,9 @@ export async function verifyWithSidecarBytes(
       'media re-hashed and compared to the signed hash',
       ...pqPerformedLines(rec.pq),
     ],
-    checksNotPerformed: legacyNotPerformed,
+    checksNotPerformed: [...legacyNotPerformed, ...pqAbsentLines(pqStatusFor(null, rec.pq, false, record))],
     signerTrust: legacyTrust,
+    pqStatus: pqStatusFor(null, rec.pq, false, record),
   };
 }
 

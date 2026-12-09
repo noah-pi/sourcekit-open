@@ -7,10 +7,11 @@
  *   vault/
  *     index.json          item metadata (ids, kinds, hashes, signer fingerprint,
  *                         capture timestamps, hasLocation, phash; no media, no
- *                         coordinates). Plaintext: sealing it without atomic
- *                         writes risks an empty-read overwrite destroying the
- *                         index. A sealed, AAD-bound v2 format is the intended
- *                         successor.
+ *                         coordinates). Sealed v2: AES-256-GCM under the vault
+ *                         key, header-bound AAD, written temp-then-rename
+ *                         (indexCodec.ts). A plaintext v1 index is read once,
+ *                         rewritten sealed, and after that refused
+ *                         (migrateVaultIndex).
  *     {id}.bin            AES-256-GCM encrypted media bytes
  *     {id}.att.json       attestation record, AES-256-GCM encrypted (it carries
  *                         location/byline, so it gets the same protection as media)
@@ -23,7 +24,16 @@
  * state ({id}.json, sealed, master seed until burn) and chunk maps
  * ({id}.chunks.json, sealed). It sits outside vault/, so deleteItem and
  * destroyVault must clear it: a delete that strands the disclosure state
- * leaves behind the master seed that can open withheld rungs.
+ * leaves behind the master seed that can open withheld rungs. Each item's seed
+ * is sealed under its own keychain key (disclosureStore.ts); deleteItem and
+ * destroyVault delete those keys before the files.
+ *
+ * Backups: vault/, disclosure/ and seal-queue/ (plus evidence/ and capture/
+ * when present) are marked excluded from iCloud and computer backups
+ * (NSURLIsExcludedFromBackupKey, modules/vault-files) on every ensureVaultDirs. Without that native module (Expo Go, an older build)
+ * they are backed up, still sealed; vaultBackupExclusion() reports which. The
+ * keys are WHEN_UNLOCKED_THIS_DEVICE_ONLY either way, so the vault cannot be
+ * opened on another phone.
  */
 
 import * as FileSystem from 'expo-file-system/legacy';
@@ -35,6 +45,15 @@ import { pHashFromGray32 } from '../lib/phash';
 import { randomBytes } from '@noble/hashes/utils';
 import { sha256 } from '@noble/hashes/sha256';
 import { encryptBytes, decryptBytes } from '../lib/cipher';
+import {
+  VaultIndexCorruptedError,
+  readIndexWith,
+  writeIndexWith,
+  migrateIndexWith,
+  type IndexDeps,
+} from './indexCodec';
+import { disclosureKeyAlias, isDisclosureItemId } from './disclosureStore';
+import { excludeFromBackup, renameReplacing, vaultNativeAvailable } from './vaultNative';
 import { readFileBytes, writeFileBytes } from '../lib/fileHash';
 import { utf8ToBytes, bytesToUtf8, base64ToBytes, bytesToBase64, bytesToHex } from '../lib/bytes';
 import type { AttestationRecord } from '../provenance/manifest';
@@ -68,6 +87,24 @@ const PLAIN_CACHE = `${FileSystem.cacheDirectory}verify-plain/`;
 const DISCLOSURE_DIR = `${FileSystem.documentDirectory}disclosure/`;
 
 const KEY_OPTIONS: SecureStore.SecureStoreOptions = {
+  keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
+};
+
+/**
+ * One-way flag: set once the index (and every record) is sealed. After it,
+ * a plaintext index or a plaintext record is refused, so file access alone
+ * cannot plant one. Kept across destroyVault: a fresh vault is written
+ * sealed from the start.
+ */
+const INDEX_SEALED_FLAG = 'verify_vault_index_sealed_v2';
+
+/**
+ * Per-item disclosure keys (disclosureStore.ts). No user-presence ACL: the
+ * burn scheduler must be able to read and delete them without a prompt, and
+ * the seed box they open sits inside a file sealed under the vault key, which
+ * carries the ACL.
+ */
+export const ITEM_KEY_OPTIONS: SecureStore.SecureStoreOptions = {
   keychainAccessible: SecureStore.WHEN_UNLOCKED_THIS_DEVICE_ONLY,
 };
 
@@ -374,6 +411,49 @@ export async function unsealVaultBytes(blob: Uint8Array): Promise<Uint8Array | n
 }
 
 /**
+ * Strict open: null only when the tag fails (wrong key, altered bytes, wrong
+ * AAD); a vault key that cannot be read now throws VAULT_LOCKED_MESSAGE.
+ * Callers that must not mistake "locked" for "not ours" use this, not
+ * unsealVaultBytes.
+ */
+async function openVaultBlob(blob: Uint8Array, aad: Uint8Array | undefined): Promise<Uint8Array | null> {
+  const key = await getVaultKey();
+  try {
+    return decryptBytes(key, blob, aad);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The vault-key layer for the disclosure store (disclosureStoreApp.ts):
+ * AAD-bound seal and strict open, plus the strict reader for v1 disclosure
+ * files (no AAD, JSON).
+ */
+export const vaultSealer = {
+  async seal(plain: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
+    inFlightSeals++;
+    try {
+      return encryptBytes(await getVaultKey(), plain, aad);
+    } finally {
+      inFlightSeals--;
+    }
+  },
+  open(blob: Uint8Array, aad: Uint8Array): Promise<Uint8Array | null> {
+    return openVaultBlob(blob, aad);
+  },
+  async openLegacyJson(blob: Uint8Array): Promise<unknown | null> {
+    const plain = await openVaultBlob(blob, undefined);
+    if (!plain) return null;
+    try {
+      return JSON.parse(bytesToUtf8(plain));
+    } catch {
+      return null;
+    }
+  },
+};
+
+/**
  * A path inside the plain cache, the directory _layout wipes on lock,
  * background, and cold start. Transient working copies only.
  */
@@ -381,53 +461,163 @@ export function plainWorkUri(name: string): string {
   return `${PLAIN_CACHE}${name}`;
 }
 
+/** sealQueue.DIR, inlined like DISCLOSURE_DIR (sealQueue imports us). */
+const SEAL_QUEUE_DIR = `${FileSystem.documentDirectory}seal-queue/`;
+/** sealQueue's evidence root and the capture screen's working folder, inlined for the same reason. */
+const EVIDENCE_DIRS = [
+  `${FileSystem.documentDirectory}evidence/`,
+  `${FileSystem.documentDirectory}capture/`,
+  // archiveAnchorStore.ts: sealed Merkle batches (record leaves + receipts).
+  `${FileSystem.documentDirectory}archive-anchor/`,
+];
+
+export type BackupExclusion = 'excluded' | 'not-excluded' | 'unavailable' | 'unknown';
+let backupExclusion: BackupExclusion = 'unknown';
+
+/**
+ * Whether the vault folders are confirmed excluded from iCloud and computer
+ * backups: 'excluded' only when the OS read the flag back on every folder;
+ * 'unavailable' when the native module is not in this build.
+ */
+export function vaultBackupExclusion(): BackupExclusion {
+  return backupExclusion;
+}
+
 export async function ensureVaultDirs(): Promise<void> {
-  for (const dir of [VAULT_DIR, PLAIN_CACHE]) {
+  for (const dir of [VAULT_DIR, PLAIN_CACHE, DISCLOSURE_DIR, SEAL_QUEUE_DIR]) {
     const info = await FileSystem.getInfoAsync(dir);
     if (!info.exists) await FileSystem.makeDirectoryAsync(dir, { intermediates: true });
+  }
+  // Re-marked every time: the flag belongs to the folder, so a folder that
+  // was deleted and recreated (destroyVault) would otherwise lose it. The
+  // plain cache lives in Caches, which is never backed up.
+  if (!vaultNativeAvailable()) {
+    backupExclusion = 'unavailable';
+    return;
+  }
+  let all = true;
+  for (const dir of [VAULT_DIR, DISCLOSURE_DIR, SEAL_QUEUE_DIR]) {
+    if (!(await excludeFromBackup(dir))) all = false;
+  }
+  backupExclusion = all ? 'excluded' : 'not-excluded';
+  // Capture-side evidence folders (sensor logs, stereo artifacts) belong to
+  // vault items that cannot be opened elsewhere either; best-effort, and only
+  // when they already exist.
+  for (const dir of EVIDENCE_DIRS) {
+    if ((await FileSystem.getInfoAsync(dir)).exists) await excludeFromBackup(dir);
   }
 }
 
 /**
  * Thrown when index.json exists but cannot be read or parsed (a torn write,
- * truncation, or an unknown format). Distinct from a missing index, which
- * reads as empty. Every save path funnels its read-modify-write through
- * readIndex, so this error refuses the write; persisting an empty-looking read
- * over a corrupted index would orphan every record in the vault. Recovery is
- * rebuildIndexFromRecords().
+ * truncation, a failed tag, an unknown format, or a plaintext index after the
+ * vault was sealed). Distinct from a missing index, which reads as empty.
+ * Every save path funnels its read-modify-write through readIndex, so this
+ * error refuses the write; persisting an empty-looking read over a corrupted
+ * index would orphan every record in the vault. Recovery is
+ * rebuildIndexFromRecords(). Defined in indexCodec.ts.
  */
-export class VaultIndexCorruptedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = 'VaultIndexCorruptedError';
+export { VaultIndexCorruptedError };
+
+/**
+ * The sealed flag. A keychain read that fails (the phone is locked) throws,
+ * which is neither "sealed" nor "not sealed": the index read stops with that
+ * error instead of accepting plaintext, and instead of calling the v1 index
+ * corrupt and rebuilding it. Plaintext is never accepted on a guess.
+ */
+async function indexSealed(): Promise<boolean> {
+  return (await SecureStore.getItemAsync(INDEX_SEALED_FLAG, KEY_OPTIONS)) === '1';
+}
+
+/** Temp-then-rename. rename(2) through the native module when present, else legacy move (see indexCodec.ts). */
+async function moveReplacing(from: string, to: string): Promise<void> {
+  if ((await renameReplacing(from, to)) === null) {
+    await FileSystem.moveAsync({ from, to });
   }
 }
 
+/** Atomic file write for sealed vault files: temp file, then rename over the target. */
+async function writeFileAtomic(uri: string, bytes: Uint8Array): Promise<void> {
+  const tmp = `${uri}.tmp`;
+  await writeFileBytes(tmp, bytes);
+  await moveReplacing(tmp, uri);
+}
+
+const indexDeps: IndexDeps = {
+  path: INDEX_FILE,
+  fs: {
+    exists: async (path) => (await FileSystem.getInfoAsync(path)).exists,
+    readBytes: (path) => readFileBytes(path),
+    writeBytes: (path, bytes) => writeFileBytes(path, bytes),
+    move: (from, to) => moveReplacing(from, to),
+    remove: (path) => FileSystem.deleteAsync(path, { idempotent: true }),
+  },
+  getKey: () => getVaultKey(),
+  isSealed: indexSealed,
+};
+
 async function readIndex(): Promise<VaultIndexEntry[]> {
-  const info = await FileSystem.getInfoAsync(INDEX_FILE);
-  if (!info.exists) return []; // fresh vault — missing is empty, not an error
-  let raw: string;
-  try {
-    raw = await FileSystem.readAsStringAsync(INDEX_FILE);
-  } catch (e) {
-    throw new VaultIndexCorruptedError(`vault index exists but could not be read: ${String(e)}`);
-  }
-  try {
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed.items)) return parsed.items;
-  } catch {
-    // Fall through: an unparseable index is corruption, not emptiness.
-  }
-  throw new VaultIndexCorruptedError('vault index is corrupted; refusing to read it as empty');
+  return (await readIndexWith<VaultIndexEntry>(indexDeps)).items;
 }
 
 async function writeIndex(items: VaultIndexEntry[]): Promise<void> {
-  // Atomic write: serialize to a temp file, then rename. Rename is atomic on
-  // APFS, so a crash mid-save strands a leftover .tmp, overwritten by the next
-  // save, instead of tearing index.json.
-  const tmp = `${INDEX_FILE}.tmp`;
-  await FileSystem.writeAsStringAsync(tmp, JSON.stringify({ items }));
-  await FileSystem.moveAsync({ from: tmp, to: INDEX_FILE });
+  await writeIndexWith(indexDeps, items);
+}
+
+let indexMigration: Promise<void> | null = null;
+
+/**
+ * One-time move to the sealed vault, under the index lock:
+ *   1. every plaintext `{id}.att.json` (vaults from before record sealing)
+ *      is re-sealed in place, atomically;
+ *   2. a plaintext v1 index.json is read once and rewritten sealed over
+ *      itself (the rename removes the v1 file), or a missing one stays
+ *      missing;
+ *   3. the one-way sealed flag is set; from then on plaintext is refused.
+ * Needs the vault key, so it runs at the first unlocked listItems of a
+ * session. Failure mode: any error (a locked key, a record that will not
+ * re-seal, a v1 index that does not parse) leaves the flag unset and the
+ * vault readable as before, and the next session retries; a v1 index that
+ * does not parse is the existing corruption path (rebuild from records).
+ */
+export function migrateVaultIndex(): Promise<void> {
+  if (!indexMigration) {
+    indexMigration = withIndexLock(async () => {
+      if (await indexSealed()) return;
+      await getVaultKey(); // fail fast on a locked vault, before touching files
+      await resealPlaintextRecords();
+      await migrateIndexWith(indexDeps, async () => {
+        await SecureStore.setItemAsync(INDEX_SEALED_FLAG, '1', KEY_OPTIONS);
+      });
+    }).catch((e) => {
+      indexMigration = null; // retry later
+      throw e;
+    });
+  }
+  return indexMigration;
+}
+
+async function resealPlaintextRecords(): Promise<void> {
+  let names: string[] = [];
+  try {
+    names = await FileSystem.readDirectoryAsync(VAULT_DIR);
+  } catch {
+    return; // no vault dir: nothing to re-seal
+  }
+  for (const name of names) {
+    if (!name.endsWith('.att.json')) continue;
+    const uri = `${VAULT_DIR}${name}`;
+    const bytes = await readFileBytes(uri);
+    if ((await openVaultBlob(bytes, undefined)) !== null) continue; // already sealed
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(bytesToUtf8(bytes));
+    } catch {
+      parsed = null;
+    }
+    if ((parsed as AttestationRecord | null)?.format !== 'verify-attestation') continue; // not a record; left for rebuild to skip
+    await writeFileAtomic(uri, await sealVaultJson(parsed));
+  }
 }
 
 /**
@@ -445,6 +635,9 @@ export function subscribeVaultNotices(cb: VaultNoticeListener): () => void {
 }
 
 export async function listItems(): Promise<VaultIndexEntry[]> {
+  // Best-effort here: a locked key or a failed step leaves the vault as it
+  // was, and the read below applies the same rules either way.
+  await migrateVaultIndex().catch(() => {});
   let items: VaultIndexEntry[];
   try {
     items = await readIndex();
@@ -653,12 +846,15 @@ export async function saveItem(params: SaveItemParams): Promise<VaultIndexEntry>
 }
 
 export async function getRecord(id: string): Promise<AttestationRecord | null> {
+  if (!isDisclosureItemId(id)) return null;
   try {
     const bytes = await readFileBytes(`${VAULT_DIR}${id}.att.json`);
-    // Sealed format first, plaintext fallback for older vaults.
+    // Sealed format first. The plaintext fallback serves only vaults not yet
+    // migrated: after migrateVaultIndex re-sealed every record, a plaintext
+    // record was planted, not written by the app.
     const sealed = await unsealVaultJson<AttestationRecord>(bytes);
     let parsed: unknown = sealed;
-    if (!parsed) {
+    if (!parsed && !(await indexSealed().catch(() => true))) {
       try { parsed = JSON.parse(bytesToUtf8(bytes)); } catch { parsed = null; }
     }
     return (parsed as AttestationRecord | null)?.format === 'verify-attestation' ? (parsed as AttestationRecord) : null;
@@ -681,7 +877,9 @@ export async function updateRecord(
     const current = await getRecord(id);
     if (!current) return null;
     const next = mutate(current);
-    await writeFileBytes(`${VAULT_DIR}${id}.att.json`, await sealVaultJson(next));
+    // Temp-then-rename: an in-place overwrite torn by a crash would lose
+    // the only copy of the record.
+    await writeFileAtomic(`${VAULT_DIR}${id}.att.json`, await sealVaultJson(next));
     return next;
   } catch {
     return null;
@@ -699,6 +897,9 @@ export async function updateRecord(
  */
 export async function rebuildIndexFromRecords(): Promise<{ rebuilt: number; skipped: number }> {
   await ensureVaultDirs();
+  // Fail on a locked key before reading: getRecord returns null on any
+  // failure, so a locked rebuild would otherwise skip every record.
+  await getVaultKey();
   let names: string[] = [];
   try {
     names = await FileSystem.readDirectoryAsync(VAULT_DIR);
@@ -710,6 +911,10 @@ export async function rebuildIndexFromRecords(): Promise<{ rebuilt: number; skip
   for (const name of names) {
     if (!name.endsWith('.att.json')) continue;
     const id = name.slice(0, -'.att.json'.length);
+    if (!isDisclosureItemId(id)) {
+      skipped++;
+      continue;
+    }
     try {
       const record = await getRecord(id);
       const media = await FileSystem.getInfoAsync(`${VAULT_DIR}${id}.bin`);
@@ -879,7 +1084,26 @@ export async function wipePlainCache(): Promise<void> {
   }
 }
 
+/**
+ * Deletes an item's disclosure key from the keychain and confirms it is gone.
+ * The key goes before the file: with the key gone, any copy of the file is
+ * undecryptable, whatever happens to the delete that follows.
+ */
+async function destroyDisclosureKey(id: string): Promise<boolean> {
+  const alias = disclosureKeyAlias(id);
+  try {
+    await SecureStore.deleteItemAsync(alias, ITEM_KEY_OPTIONS);
+    return (await SecureStore.getItemAsync(alias, ITEM_KEY_OPTIONS)) === null;
+  } catch {
+    return false;
+  }
+}
+
 export async function deleteItem(id: string): Promise<void> {
+  if (!isDisclosureItemId(id)) throw new Error('Not a vault item id');
+  // Disclosure key first (see destroyDisclosureKey). A failed key delete
+  // does not stop the item delete; the files below still go.
+  await destroyDisclosureKey(id);
   await withIndexLock(async () => {
     const items = await readIndex();
     await writeIndex(items.filter((i) => i.id !== id));
@@ -899,11 +1123,26 @@ export async function deleteItem(id: string): Promise<void> {
   // Disclosure store: the item's disclosure state and chunk maps go with it.
   // Idempotent, since either may be absent.
   await FileSystem.deleteAsync(`${DISCLOSURE_DIR}${id}.json`, { idempotent: true });
+  await FileSystem.deleteAsync(`${DISCLOSURE_DIR}${id}.json.tmp`, { idempotent: true });
   await FileSystem.deleteAsync(`${DISCLOSURE_DIR}${id}.chunks.json`, { idempotent: true });
+  await FileSystem.deleteAsync(`${VAULT_DIR}${id}.att.json.tmp`, { idempotent: true });
+  await FileSystem.deleteAsync(`${VAULT_DIR}${id}.depth.bin`, { idempotent: true });
+  await FileSystem.deleteAsync(`${VAULT_DIR}${id}.tiles.json`, { idempotent: true });
 }
 
 /** Wipes vault contents, index, plain cache, seal-queue drafts, the disclosure store, and the vault key. */
 export async function destroyVault(): Promise<void> {
+  // Disclosure keys first, while the folder still names the items: keychain
+  // items outlive the files (and an app reinstall) unless deleted.
+  try {
+    for (const name of await FileSystem.readDirectoryAsync(DISCLOSURE_DIR)) {
+      if (!name.endsWith('.json') || name.endsWith('.chunks.json')) continue;
+      const id = name.slice(0, -'.json'.length);
+      if (isDisclosureItemId(id)) await destroyDisclosureKey(id);
+    }
+  } catch {
+    // No disclosure folder: no keys named by it.
+  }
   keyCache = null;
   thumbUriCache.clear();
   snippetCache.clear();
@@ -917,6 +1156,9 @@ export async function destroyVault(): Promise<void> {
   // Disclosure store: every item's disclosure state and chunk maps, including
   // any unburned master seeds, die with the vault.
   await FileSystem.deleteAsync(DISCLOSURE_DIR, { idempotent: true });
+  // archiveAnchorStore.DIR, inlined for the same reason: its batches list
+  // every record's leaf hash and are sealed under the key deleted below.
+  await FileSystem.deleteAsync(`${FileSystem.documentDirectory}archive-anchor/`, { idempotent: true });
   await SecureStore.deleteItemAsync(KEY_STORE, KEY_OPTIONS);
   await SecureStore.deleteItemAsync(KEY_STORE_ACL, KEY_OPTIONS);
   await SecureStore.deleteItemAsync(ACL_FLAG, KEY_OPTIONS);

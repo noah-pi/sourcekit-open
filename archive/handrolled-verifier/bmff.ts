@@ -131,7 +131,21 @@ export interface ExtractedBmffStore {
   boxSize: number;
 }
 
-/** Locates and unwraps the C2PA manifest uuid box, if present. */
+/**
+ * More than one C2PA-uuid root box. The spec's mandatory /uuid exclusion
+ * exempts EVERY box carrying the C2PA usertype, so a second one is unhashed
+ * content inside a file that still verifies — and two manifest stores are
+ * two answers to "which credentials does this file carry" (c2pa-rs refuses
+ * the same shape). Not BmffUnsupported: this is not a structure the spec
+ * allows and we merely lack, it is an ambiguous file (audit fix 5, F4).
+ */
+export class BmffAmbiguous extends Error {}
+
+/**
+ * Locates and unwraps the C2PA manifest uuid box, if present. Throws
+ * BmffUnsupported for merkle-aux manifests and BmffAmbiguous when the file
+ * carries any second C2PA-uuid box.
+ */
 export function extractC2paStoreBmff(bytes: Uint8Array): ExtractedBmffStore | null {
   let boxes: RootBox[];
   try {
@@ -139,10 +153,12 @@ export function extractC2paStoreBmff(bytes: Uint8Array): ExtractedBmffStore | nu
   } catch {
     return null;
   }
-  for (const b of boxes) {
-    if (b.type !== 'uuid' || b.size < 8 + 16 + 4 + 2) continue;
+  const c2paBoxes = boxes.filter((b) =>
+    b.type === 'uuid' && b.size >= 8 + 16 && C2PA_UUID_BYTES.every((v, i) => bytes[b.start + 8 + i] === v));
+  let found: ExtractedBmffStore | null = null;
+  for (const b of c2paBoxes) {
+    if (b.size < 8 + 16 + 4 + 2) continue;
     const base = b.start + 8;
-    if (!C2PA_UUID_BYTES.every((v, i) => bytes[base + i] === v)) continue;
     // version/flags at base+16..base+20, then NUL-terminated box_purpose
     let q = base + 20;
     const purposeStart = q;
@@ -151,6 +167,7 @@ export function extractC2paStoreBmff(bytes: Uint8Array): ExtractedBmffStore | nu
     const purpose = String.fromCharCode(...bytes.subarray(purposeStart, q));
     if (purpose !== 'manifest') continue; // e.g. a 'merkle' aux box — not ours
     // merkle offset (u64 BE) must be 0: we never write merkle aux boxes
+    if (q + 1 + 8 > b.start + b.size) continue;
     let merkleOffset = 0;
     for (let i = 0; i < 8; i++) merkleOffset = merkleOffset * 256 + bytes[q + 1 + i];
     if (merkleOffset !== 0) {
@@ -158,9 +175,13 @@ export function extractC2paStoreBmff(bytes: Uint8Array): ExtractedBmffStore | nu
     }
     const payloadStart = q + 1 + 8;
     if (payloadStart >= b.start + b.size) continue;
-    return { payload: bytes.subarray(payloadStart, b.start + b.size), boxStart: b.start, boxSize: b.size };
+    if (found) throw new BmffAmbiguous('more than one C2PA manifest box');
+    found = { payload: bytes.subarray(payloadStart, b.start + b.size), boxStart: b.start, boxSize: b.size };
   }
-  return null;
+  // A manifest box plus any other C2PA-uuid box (a stray 'merkle' box with
+  // no merkle offset pointing at it, or junk under the C2PA usertype).
+  if (found && c2paBoxes.length > 1) throw new BmffAmbiguous('a C2PA-uuid box besides the manifest');
+  return found;
 }
 
 // ---------------------------------------------------------------------------

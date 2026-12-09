@@ -169,6 +169,11 @@ export function verifyAppAttestAssertion(
   if (att.fmt !== 'apple-appattest') return fail('not an apple-appattest statement');
   const x5c = att.attStmt?.x5c;
   if (!Array.isArray(x5c) || x5c.length < 2 || !att.authData) return fail('attestation is missing its certificate chain or authData');
+  // Byte strings only (audit fix 5): `new Uint8Array(n)` on a CBOR integer
+  // allocates n zero bytes, so x5c: [2000000000, …] was a memory bomb.
+  if (!x5c.every((c) => c instanceof Uint8Array) || !(att.authData instanceof Uint8Array)) {
+    return fail('attestation is missing its certificate chain or authData');
+  }
 
   const chain = verifyChain(x5c.map((c) => new Uint8Array(c as Uint8Array)), [APPLE_ATTEST_ROOT_DER], null);
   checks.push(`Apple certificate chain → pinned Apple App Attestation root (${chain.linkCount} certs)`);
@@ -302,8 +307,8 @@ export function verifyAppAttestAssertion(
     } catch {
       return fail('the capture assertion did not decode as an Apple assertion object');
     }
-    const sig = assertObj.signature ? new Uint8Array(assertObj.signature) : null;
-    const authD = assertObj.authenticatorData ? new Uint8Array(assertObj.authenticatorData) : null;
+    const sig = assertObj?.signature instanceof Uint8Array ? new Uint8Array(assertObj.signature) : null;
+    const authD = assertObj?.authenticatorData instanceof Uint8Array ? new Uint8Array(assertObj.authenticatorData) : null;
     if (!sig || !authD || authD.length < 37) {
       return fail('the capture assertion is missing its signature or authenticator data');
     }
@@ -388,7 +393,7 @@ export function verifyCaptureAssertionSignatureDoubleHash(
 export function attestedCredentialKey(attestationBase64: string): Uint8Array | null {
   try {
     const att = decode(base64ToBytes(attestationBase64)) as { authData?: Uint8Array };
-    if (!att.authData) return null;
+    if (!(att?.authData instanceof Uint8Array)) return null;
     const authData = new Uint8Array(att.authData);
     if (authData.length < 55) return null;
     const credIdLen = (authData[53] << 8) | authData[54];
@@ -407,7 +412,7 @@ export function attestedCredentialKey(attestationBase64: string): Uint8Array | n
 export function decodeAssertionObject(assertionBase64: string): { signature: Uint8Array; authenticatorData: Uint8Array } | null {
   try {
     const a = decode(base64ToBytes(assertionBase64)) as { signature?: Uint8Array; authenticatorData?: Uint8Array };
-    if (!a.signature || !a.authenticatorData) return null;
+    if (!(a?.signature instanceof Uint8Array) || !(a?.authenticatorData instanceof Uint8Array)) return null;
     return { signature: new Uint8Array(a.signature), authenticatorData: new Uint8Array(a.authenticatorData) };
   } catch {
     return null;

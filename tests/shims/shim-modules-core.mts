@@ -8,3 +8,8 @@
 export function requireNativeModule<T>(_name: string): T | null {
   return null;
 }
+
+/** The optional variant vaultNative.ts uses: absent in the lab, as in Expo Go. */
+export function requireOptionalNativeModule<T>(_name: string): T | null {
+  return null;
+}

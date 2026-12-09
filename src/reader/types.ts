@@ -70,25 +70,6 @@ export interface EvidenceCard {
 }
 
 /**
- * One rung of the custody ladder: a projection of checks already performed
- * by verify-core. Computes no new cryptography.
- */
-export interface RungResult {
-  /** 1-based position on the ladder. */
-  rung: number;
-  /** The rung's name, not its status. */
-  title: string;
-  state: CheckState;
-  /**
-   * One clause naming what was compared, or why the rung did not run or
-   * could not decide. No verdict words.
-   */
-  detail: string;
-  /** Optional checkable rows (fingerprints, digests, counts) the UI lists. */
-  rows?: { label: string; value: string }[];
-}
-
-/**
  * checks × claims — which check bears on which claim, and how it landed.
  * Sparse: a cell exists only where the check actually speaks to the claim.
  */

@@ -9,7 +9,7 @@
  *     failed = proven tamper, not-applicable = structurally unevaluable.
  *  2. Integrity failure splits: broken credentials block every rung above;
  *     changed media fails rung 1 but leaves signer/attestation/time live.
- *  3. Org-vouching comes only from outside the file (roster, trust list); a
+ *  3. Org-vouching comes only from outside the file (a trust list); a
  *     self-asserted org root is rung 2 with an out-of-band caveat.
  *  4. Time rungs count independent anchors only; unpinned TSAs, unchecked
  *     ledger bindings, and the device clock are unreached, each named.
@@ -23,17 +23,15 @@ const check = (name: string, ok: boolean, detail = '') => {
   else { fail++; console.log(`  FAIL ${name}${detail ? ' — ' + detail : ''}`); }
 };
 
-/** All-five-reached fixture: INTACT, roster-active, attested, double-anchored. */
+/** All-five-reached fixture: INTACT, on a curated trust list, attested, double-anchored. */
 const base: LadderInput = {
   manifestFound: true,
   verdict: 'INTACT',
   signatureValid: true,
   fingerprintMatches: true,
   assetHashMatches: true,
-  tier: 'roster',
-  rosterState: 'active',
-  rosterNewsroom: 'The Lab Gazette',
-  trustListName: null,
+  tier: 'trust-list',
+  trustListName: 'C2PA curated list',
   orgChain: { linksValid: true, topSubject: 'The Lab Gazette' },
   appAttest: { present: true, valid: true },
   hardwareNotApplicable: null,
@@ -66,7 +64,7 @@ const timeRung = (l: Ladder) => rung(l, 'time');
     l.rungs.map((r) => r.id).join(',') === 'bytes,time,hardware,known-key');
   check('base: rung labels are the short checkable names',
     l.rungs.map((r) => r.label).join(' | ') ===
-    // The signer rung merges known-key and org-vouched: a roster entry or
+    // The signer rung merges known-key and org-vouched: a curated
     // trust-list accession is the identification.
     'Media unchanged since signing | Time confirmed by independent anchor | Device integrity attested | Signer identified');
   check('base: double anchor says "both sides"', timeRung(l).detail.includes('Countersigned by a recognized authority') && timeRung(l).detail.includes('Bitcoin block'));
@@ -102,40 +100,26 @@ const timeRung = (l: Ladder) => rung(l, 'time');
 
 // --- 3. signer rungs: outside vouching only --------------------------------
 {
-  const unknown = projectTrustLadder(over({ tier: 'unknown', rosterState: null, rosterNewsroom: null, orgChain: null }))!;
+  const unknown = projectTrustLadder(over({ tier: 'unknown', orgChain: null }))!;
   check('signer: unknown key is unreached, NEVER failed', signer(unknown).state === 'unreached' && signer(unknown).detail.includes('vouches for itself and nothing else'));
   check('signer: unknown key leaves org-vouching unreached', signer(unknown).state === 'unreached');
 
-  const own = projectTrustLadder(over({ tier: 'this-device', rosterState: null, rosterNewsroom: null, orgChain: null }))!;
+  const own = projectTrustLadder(over({ tier: 'this-device', orgChain: null }))!;
   // Recognizing this device's own key is not identification, so rung 2 stays
   // unreached until something outside the file vouches for the signer.
   check('signer: this-device never reaches rung 2 (self-recognition is not vouching)',
     signer(own).state === 'unreached' && signer(own).detail.includes("this device's own key"));
   check('signer: this-device names what is missing', signer(own).detail.includes('Nothing outside the file vouches'));
 
-  const org = projectTrustLadder(over({ tier: 'org', rosterState: null, rosterNewsroom: null }))!;
+  const org = projectTrustLadder(over({ tier: 'org' }))!;
   // A self-asserted root names an organization without identifying anyone,
   // so the merged signer rung stays unreached with the reason.
   check('signer: self-asserted org root does NOT reach', signer(org).state === 'unreached' && signer(org).detail.includes('nobody outside the file confirms that name'));
   check('signer: org root names the out-of-band step', signer(org).detail.includes('Ask the organization for their fingerprint'));
 
-  const list = projectTrustLadder(over({ tier: 'trust-list', rosterState: null, rosterNewsroom: null, trustListName: 'C2PA curated list' }))!;
+  const list = projectTrustLadder(over({ tier: 'trust-list', trustListName: 'C2PA curated list' }))!;
   check('signer: a curated trust list reaches the signer rung', signer(list).state === 'reached' && signer(list).detail.includes('trust list'));
-
-  const revoked = projectTrustLadder(over({ rosterState: 'revoked' }))!;
-  check('signer: signed-after-revocation FAILS rung 3', signer(revoked).state === 'failed' && signer(revoked).detail.includes('revoked') && revoked.anyFailed);
-
-  const tooEarly = projectTrustLadder(over({ rosterState: 'not-yet-valid' }))!;
-  check('signer: signed-before-membership FAILS rung 3', signer(tooEarly).state === 'failed' && signer(tooEarly).detail.includes('before'));
-
-  const laterRevoked = projectTrustLadder(over({ rosterState: 'active-then-revoked' }))!;
-  check('signer: capture predating a later revocation stays reached', signer(laterRevoked).state === 'reached' && signer(laterRevoked).detail.includes('predates'));
-
-  const expired = projectTrustLadder(over({ rosterState: 'expired' }))!;
-  check('signer: expired membership is unreached, named', signer(expired).state === 'unreached' && signer(expired).detail.includes('expired'));
-
-  const unknownTime = projectTrustLadder(over({ rosterState: 'unknown-time' }))!;
-  check('signer: unevaluable membership is unreached, named', signer(unknownTime).state === 'unreached' && signer(unknownTime).detail.includes('cannot tell whether they were still a member'));
+  // Roster timing cases went with the roster tier (no rosters ship).
 }
 
 // --- 2. integrity failure splits -------------------------------------------
@@ -171,7 +155,7 @@ const timeRung = (l: Ladder) => rung(l, 'time');
   check('hardware: de-identified copy is not-applicable, reason named',
     hardware(deid).state === 'not-applicable' && hardware(deid).detail.includes('one-time key'));
 
-  const none = projectTrustLadder(over({ appAttest: { present: false, valid: false } }))!;
+  const none = projectTrustLadder(over({ appAttest: { present: false, valid: false }, orgChain: null }))!;
   check('hardware: absent attestation is unreached, neutral', hardware(none).state === 'unreached');
 
   // The attestation environment is named; a dev attestation is neither
@@ -218,7 +202,7 @@ const timeRung = (l: Ladder) => rung(l, 'time');
 {
   const hist = { priorCaptures: 5, firstSeen: '2026-03-02T10:00:00Z' };
   const l = projectTrustLadder(over({
-    tier: 'unknown', rosterState: null, rosterNewsroom: null, orgChain: null, localHand: hist,
+    tier: 'unknown', orgChain: null, localHand: hist,
   }))!;
   check('known hand: rung 2 stays UNREACHED (local history is not vouching)',
     signer(l).state === 'unreached');
@@ -228,7 +212,7 @@ const timeRung = (l: Ladder) => rung(l, 'time');
     signer(l).detail.includes('local history, not vouching'));
 
   const noHist = projectTrustLadder(over({
-    tier: 'unknown', rosterState: null, rosterNewsroom: null, orgChain: null, localHand: null,
+    tier: 'unknown', orgChain: null, localHand: null,
   }))!;
   check('no history: the mint-a-key caveat stands alone',
     signer(noHist).detail.includes('Anyone can make a key in a second') && !signer(noHist).detail.includes('known signer'));

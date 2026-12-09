@@ -54,7 +54,9 @@
     "ios": "expo start --ios",
     "android": "expo start --android",
     "lab": "node tests/stage.mjs && npm --prefix tests/.staged install",
-    "test": "node tests/stage.mjs && npm --prefix tests/.staged install && node tests/run-all.mjs",
+    "test:audit": "tsx scripts/test-audit-identity-pq.mts && tsx scripts/test-audit-pki-time.mts && tsx scripts/test-audit-vault.mts && tsx scripts/test-audit-keys.mts && tsx scripts/test-audit-verifier.mts && tsx scripts/test-audit-followups.mts",
+    "fuzz:smoke": "tsx scripts/fuzz-verifier.mts --seconds 30",
+    "test": "node tests/stage.mjs && npm --prefix tests/.staged install && node tests/run-all.mjs && npm run test:audit",
     "typecheck": "tsc --noEmit"
   },
   "description": "Source Kit \u2014 the open core of a camera that cryptographically seals every capture at the shutter.",

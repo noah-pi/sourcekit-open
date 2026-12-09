@@ -22,10 +22,34 @@
  *
  * What we deliberately do NOT do: accept private keys. Any "credential"
  * that ships a key is a liability, not an upgrade.
+ *
+ * Key types: the DEVICE leaf must bind a P-256 key, because that is the
+ * Secure Enclave key that signs. The org CA may be any key x509.ts verifies
+ * (P-256, P-384, RSA ≥ 2048); P-384 or RSA-3072 is the recommendation for a
+ * CA that should outlive the devices it certifies (docs/IDENTITY.md).
+ *
+ * Post-quantum binding: an org CA may put the device's ML-DSA-65 key
+ * fingerprint in the leaf, in the private-use, non-critical extension
+ * defined in src/lib/pq.ts (OID_SOURCEKIT_PQ_KEY). A verifier that walks the chain then knows the PQ layer is
+ * mandatory for this signer, the same way a sourcekit-site/2 listing does.
  */
 
+/**
+ * The ML-DSA fingerprint a certificate binds (src/lib/pq.ts
+ * OID_SOURCEKIT_PQ_KEY), lowercase hex, or null when it carries none.
+ */
+export function pqFingerprintFromCert(certDer: Uint8Array): string | null {
+  try {
+    return pqFingerprintFromCertExtensions(parseCertificate(certDer).extensions);
+  } catch {
+    return null;
+  }
+}
+
 import * as SecureStore from 'expo-secure-store';
-import { publicKeyFromCert, verifyChain } from './x509';
+import { parseCertificate, publicKeyFromCert, verifyChain } from './x509';
+import { pqFingerprintFromCertExtensions } from './pq';
+export { OID_SOURCEKIT_PQ_KEY, encodePqKeyExtensionValue } from './pq';
 import { base64ToBytes, bytesToBase64, bytesToHex, equalBytes, utf8ToBytes, bytesToUtf8 } from './bytes';
 
 const STORE_KEY = 'verify_org_credential_v1';
@@ -55,6 +79,8 @@ export interface OrgCredential {
     serialHex: string;
     notBefore: string;
     notAfter: string;
+    /** ML-DSA fingerprint the leaf binds (OID_SOURCEKIT_PQ_KEY), if any. */
+    pqFingerprint?: string | null;
   };
   importedAt: string;
   /**
@@ -146,7 +172,10 @@ export function parseCertInfo(certDer: Uint8Array): CertInfo {
   // so it has to read the key the certificate actually binds — the first
   // P-256 point in the DER need not be it.
   const certKey = publicKeyFromCert(certDer);
-  const publicKey = certKey?.kind === 'ec' ? certKey.point : null;
+  // P-256 only: the device leaf binds the Secure Enclave key, which is
+  // P-256. A P-384 point here used to pass as "the public key" and only
+  // failed later, at the byte comparison, with a misleading message.
+  const publicKey = certKey?.kind === 'ec' && certKey.curve === 'p256' ? certKey.point : null;
   if (!publicKey) throw new Error('Not a P-256 ECDSA certificate (no supported public key found)');
 
   return {
@@ -197,7 +226,10 @@ export async function setOrgCredential(leafDer: Uint8Array, caDer: Uint8Array | 
   if (Date.parse(info.notBefore) > now) throw new Error(`Certificate is not valid until ${info.notBefore}.`);
   if (Date.parse(info.notAfter) <= now) throw new Error(`Certificate expired ${info.notAfter}. Ask your organization to re-issue.`);
   if (caDer) {
-    parseCertInfo(caDer); // sanity: must at least be a parseable cert
+    // parseCertificate, not parseCertInfo: the CA is read only to check it
+    // signed this leaf, and parseCertInfo demands a P-256 key, which
+    // rejected every P-384 or RSA organization CA.
+    parseCertificate(caDer);
     // Real validation: the CA must actually have signed this leaf (signature,
     // name chaining, CA flag, validity). Without this check anyone could
     // self-issue a "credential" claiming any organization.
@@ -218,6 +250,7 @@ export async function setOrgCredential(leafDer: Uint8Array, caDer: Uint8Array | 
       serialHex: info.serialHex,
       notBefore: info.notBefore,
       notAfter: info.notAfter,
+      pqFingerprint: pqFingerprintFromCert(leafDer),
     },
     importedAt: new Date().toISOString(),
     ...(sourceDomain ? { sourceDomain } : {}),

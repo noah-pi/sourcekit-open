@@ -61,6 +61,9 @@ import {
   type AttestState,
 } from '../../src/lib/appAttest';
 import { enclaveGetPublicKey } from '../../src/lib/enclave';
+import { pqEnclaveRefusal, pqEnrollmentInfo, pqKeyStatusLine, pqListingStale, PQ_LISTING_STALE } from '../../src/lib/pqKeyStore';
+import { archiveAnchorCounts } from '../../src/lib/archiveAnchorStore';
+import { archiveAnchorLine } from '../../src/lib/archiveAnchor';
 import {
   getOrgCredential, clearOrgCredential, orgCertChainForKey, type OrgCredential,
 } from '../../src/lib/orgCert';
@@ -74,7 +77,7 @@ import {
 import { base64ToBytes, bytesToHex } from '../../src/lib/bytes';
 import { hasPasscode, removePasscode } from '../../src/vault/passcode';
 import { downgradeVaultKeyAcl } from '../../src/vault/vaultFs';
-import { destroyVault } from '../../src/vault/vaultFs';
+import { destroyVault, vaultBackupExclusion } from '../../src/vault/vaultFs';
 import { subscribeDiagnostics, clearDiagnostics, logDiagnostic, type DiagnosticEvent } from '../../src/lib/diagnosticsLog';
 import { getExhibitDebugFlags, setExhibitDebugFlag, type ExhibitDebugFlagKey, type ExhibitDebugFlags } from '../../src/lib/exhibitCamera';
 
@@ -130,6 +133,11 @@ export default function SettingsScreen() {
   const [siteCred, setSiteCred] = useState<SiteCredential | null>(null);
   const [personalCred, setPersonalCred] = useState<PersonalCredential | null>(null);
   // PQ record-signature layer: enrollment info for display only.
+  const [pqLine, setPqLine] = useState<string | null>(null);
+  const [pqFp, setPqFp] = useState<string | null>(null);
+  // Archive re-anchoring: captures whose full record is not yet in a
+  // Bitcoin-confirmed tree (src/lib/archiveAnchorStore.ts).
+  const [anchorLine, setAnchorLine] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState(false);
   // The diagnostics log: the record of capture/seal events that toasts
   // can't be (they fade; this persists).
@@ -262,6 +270,17 @@ export default function SettingsScreen() {
     useCallback(() => {
       let alive = true;
       void (async () => {
+        const [pqInfo, pqRefusal, counts] = await Promise.all([
+          pqEnrollmentInfo(),
+          pqEnclaveRefusal().catch(() => null),
+          archiveAnchorCounts(),
+        ]);
+        if (!alive) return;
+        setPqLine(pqKeyStatusLine(pqInfo, pqRefusal));
+        setPqFp(pqInfo?.fingerprint ?? null);
+        setAnchorLine(counts ? archiveAnchorLine(counts) : null);
+      })();
+      void (async () => {
         const key = await getDeviceKey().catch(() => null);
         const [cred, personal] = await Promise.all([getOrgCredential(), getPersonalCredential()]);
         if (!alive) return;
@@ -350,7 +369,7 @@ export default function SettingsScreen() {
   const confirmRotateKey = () => {
     Alert.alert(
       'Rotate signing key?',
-      'A new device identity is generated and the old private key is destroyed. Past attestations remain verifiable against the old fingerprint, but new captures will sign with the new key.',
+      'A new device identity is generated and the old private keys, the post-quantum key included, are destroyed. Past attestations remain verifiable against the old fingerprints, but new captures will sign with the new keys.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -360,6 +379,8 @@ export default function SettingsScreen() {
             const k = await regenerateDeviceKey();
             setFingerprint(k.fingerprint);
             setPublicKey(k.publicKeyBase64);
+            setPqLine(null); // the next capture enrolls a new post-quantum key
+            setPqFp(null);
             setAttestState(await getAttestState().catch(() => null));
             if (orgCred) setOrgStale(true); // credential was issued for the old key
           },
@@ -524,6 +545,13 @@ export default function SettingsScreen() {
             <Button small tone="secondary" icon="refresh-outline" label="Rotate key" onPress={confirmRotateKey} />
           </View>
           <Text style={styles.rowDetail}>{keyProvenance}</Text>
+          {pqLine ? <Text style={styles.rowDetail}>{pqLine}</Text> : null}
+          {/* After a re-enrollment the website still names the old PQ key,
+              and readers would see new captures as signed by an unlisted
+              one until the document is published again. */}
+          {pqListingStale(pqFp, siteCred?.pqFingerprint) ? (
+            <Text style={styles.rowDetail}>{PQ_LISTING_STALE}</Text>
+          ) : null}
           {/* Face ID on every seal. A separate Enclave key that needs a face
               for each signature. Apple's attestation stays bound to the
               everyday key, so the trade is stated on the row, not hidden. */}
@@ -698,6 +726,7 @@ export default function SettingsScreen() {
             value={settings.otsEnabled}
             onChange={(v) => (v ? saveSettings({ otsEnabled: true }) : confirmDisableLedger())}
           />
+          {anchorLine ? <Text style={styles.rowDetail}>{anchorLine}</Text> : null}
         </Card>
 
         {/* 5. Privacy & Security */}
@@ -731,6 +760,15 @@ export default function SettingsScreen() {
             value={settings.saveToCameraRoll}
             onChange={(v) => saveSettings({ saveToCameraRoll: v })}
           />
+          <Divider />
+          <View style={{ flex: 1 }}>
+            <Text style={styles.rowTitle}>Collection storage</Text>
+            <Text style={styles.rowDetail}>
+              {vaultBackupExclusion() === 'excluded'
+                ? 'The collection stays on this phone: it is left out of iCloud and computer backups, and its keys are tied to this phone, so it cannot be opened on a new phone. Export anything you need to keep.'
+                : 'The collection’s keys are tied to this phone, so it cannot be opened on a new phone, even from a backup. Export anything you need to keep.'}
+            </Text>
+          </View>
           <Divider />
           <Button tone="secondary" icon="trash-outline" label="Erase all Source Kit data" onPress={confirmEraseAll} />
         </Card>

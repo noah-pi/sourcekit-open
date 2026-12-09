@@ -76,7 +76,15 @@ export const PINNED_SIGNERS: PinnedSigner[] = [
   { name: 'Microsoft C2PA Claims AL2 PCA 2025', certSha256: '9252fb534eaaa977ff5a4aaa7e5f670dbe8f37085213065d5a5afb68d0333cf3', source: VERIFY_SITE_SRC },
 ];
 
-/** The first pinned anchor matching any certificate in a chain, or null. */
+/**
+ * The first pinned anchor matching any certificate in a chain, or null.
+ *
+ * Presence is all this checks. It means "chains to the anchor" only for a
+ * chain that x509.verifyChain passed (linksValid) with the signing
+ * certificate as its leaf, which verifyChain now requires (x5chain[0]);
+ * then every other certificate sits above the signing key. Callers must
+ * show the anchor only alongside that verdict (derive.ts does).
+ */
 export function pinnedSignerFor(chainFingerprints: string[]): PinnedSigner | null {
   if (chainFingerprints.length === 0) return null;
   const seen = new Set(chainFingerprints.map((f) => f.toLowerCase()));

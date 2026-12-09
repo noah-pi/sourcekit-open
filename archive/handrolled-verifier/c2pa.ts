@@ -31,7 +31,7 @@ import { asciiToBytes, bytesToHex, concatBytes, utf8ToBytes, bytesToUtf8, hexToB
 import { derToP1363LowS } from '../../src/lib/der';
 import { PQ_ALG, PQ_CUSTODY, PQ_SIZES, pqFingerprint, pqPublicBlockFrom, pqVerify, type PqLayerCheck } from '../../src/lib/pq';
 import { parseCertificate, publicKeyFromCert, verifyRsaPss } from '../../src/lib/x509';
-import { parseRootBoxes, type RootBox } from './bmff';
+import { C2PA_UUID_BYTES, parseRootBoxes, type RootBox } from './bmff';
 
 // cbor-x must not wrap Uint8Array in CBOR tag 64 or JS Maps in tag 259.
 const encoder = new Encoder({ tagUint8Array: false, useRecords: false });
@@ -69,6 +69,90 @@ function unprotectedKeys(m: unknown): string[] {
 }
 
 /**
+ * End offset of the CBOR data item starting at `off`, or null when it is not
+ * well formed. A structural walk only (no values built), so it sees what a
+ * decoder hides: cbor-x keeps the LAST copy of a repeated map key, and a
+ * hygiene check that reads the decoded map never learns the first copy
+ * existed (audit fix 5). `onMap` receives each map's raw key encodings.
+ */
+function cborItemEnd(b: Uint8Array, off: number, depth: number, onMap?: (keys: Uint8Array[]) => void): number | null {
+  if (depth > 64 || off >= b.length) return null;
+  const ib = b[off];
+  const major = ib >> 5;
+  const ai = ib & 0x1f;
+  let p = off + 1;
+  let arg = ai;
+  if (ai === 24) { if (p + 1 > b.length) return null; arg = b[p]; p += 1; }
+  else if (ai === 25) { if (p + 2 > b.length) return null; arg = (b[p] << 8) | b[p + 1]; p += 2; }
+  else if (ai === 26) { if (p + 4 > b.length) return null; arg = readU32(b, p); p += 4; }
+  else if (ai === 27) {
+    if (p + 8 > b.length) return null;
+    arg = readU32(b, p) * 2 ** 32 + readU32(b, p + 4);
+    p += 8;
+  } else if (ai >= 28 && ai <= 30) return null;
+  const indefinite = ai === 31;
+  if (indefinite && (major === 0 || major === 1 || major === 6)) return null;
+  switch (major) {
+    case 0: case 1: return p;
+    case 7: return indefinite ? null : p; // a lone break is not an item
+    case 2: case 3:
+      if (!indefinite) return p + arg <= b.length ? p + arg : null;
+      while (p < b.length && b[p] !== 0xff) {
+        if (b[p] >> 5 !== major || (b[p] & 0x1f) === 31) return null; // chunks: same major, definite
+        const e = cborItemEnd(b, p, depth + 1);
+        if (e === null) return null;
+        p = e;
+      }
+      return p < b.length ? p + 1 : null;
+    case 6: return cborItemEnd(b, p, depth + 1, onMap);
+    case 4: case 5: {
+      const keys: Uint8Array[] = [];
+      for (let i = 0; indefinite ? b[p] !== 0xff : i < arg; i++) {
+        if (p >= b.length) return null;
+        const ks = p;
+        const e = cborItemEnd(b, p, depth + 1, onMap);
+        if (e === null) return null;
+        p = e;
+        if (major === 5) {
+          keys.push(b.subarray(ks, e));
+          const v = cborItemEnd(b, p, depth + 1, onMap);
+          if (v === null) return null;
+          p = v;
+        }
+      }
+      if (indefinite) p += 1;
+      if (major === 5) onMap?.(keys);
+      return p;
+    }
+  }
+  return null;
+}
+
+/**
+ * Map keys that occur more than once anywhere inside the CBOR item at
+ * `off`, compared the way cbor-x folds them into object properties (1 and
+ * "1" collide). Null when the item does not walk.
+ */
+function cborRepeatedKeys(b: Uint8Array, off: number): string[] | null {
+  const repeated = new Set<string>();
+  const end = cborItemEnd(b, off, 0, (keys) => {
+    const seen = new Set<string>();
+    for (const k of keys) {
+      let name: string;
+      try {
+        const v = decode(k) as unknown;
+        name = typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint' || typeof v === 'boolean' ? String(v) : bytesToHex(k);
+      } catch {
+        name = bytesToHex(k);
+      }
+      if (seen.has(name)) repeated.add(name);
+      seen.add(name);
+    }
+  });
+  return end === null ? null : [...repeated];
+}
+
+/**
  * Normalizes a claim's assertion reference URL to the bare assertion label.
  * Two forms exist in the wild: the shorthand
  * `self#jumbf=c2pa.assertions/<label>` (2022-era writers, and our own) and
@@ -78,6 +162,7 @@ function unprotectedKeys(m: unknown): string[] {
  * silent pass.
  */
 function assertionRefLabel(url: string): string {
+  if (typeof url !== 'string') return ''; // hostile claims: never a throw, never a label
   const m = url.match(/^self#jumbf=(?:\/c2pa\/[^/]+\/)?c2pa\.assertions\/(.+)$/);
   return m ? m[1] : url;
 }
@@ -1175,13 +1260,24 @@ export function normalizeBmffExclusions(decoded: unknown[]): BmffExclusion[] | n
   const exclusions: BmffExclusion[] = [];
   for (const e of decoded) {
     if (!e || typeof (e as { xpath?: unknown }).xpath !== 'string') return null;
-    const src = e as { xpath: string; length?: unknown; data?: unknown };
+    const src = e as { xpath: string; length?: unknown; data?: unknown; subset?: unknown; version?: unknown; flags?: unknown };
+    // Audit fix 5: subset/version/flags NARROW what an exclusion exempts
+    // (spec bmff-hash exclusion map). This walker does not implement them;
+    // dropping them silently would WIDEN the exclusion — more bytes unhashed
+    // than the signer declared. Present and non-null → malformed here.
+    if (src.subset != null || src.version != null || src.flags != null) return null;
     const clean: BmffExclusion = { xpath: src.xpath };
-    if (typeof src.length === 'number') clean.length = src.length;
+    if (typeof src.length === 'number') {
+      if (!Number.isSafeInteger(src.length) || src.length < 0) return null;
+      clean.length = src.length;
+    } else if (src.length != null) {
+      return null; // a bigint or string length is a constraint we cannot honor
+    }
     if (Array.isArray(src.data)) {
       const ds = (src.data as unknown[]).filter(
         (d): d is { offset: number; value: Uint8Array } =>
-          !!d && typeof (d as { offset?: unknown }).offset === 'number' && (d as { value?: unknown }).value instanceof Uint8Array
+          !!d && Number.isSafeInteger((d as { offset?: unknown }).offset) && ((d as { offset: number }).offset >= 0) &&
+          (d as { value?: unknown }).value instanceof Uint8Array
       );
       if (ds.length !== (src.data as unknown[]).length) return null;
       clean.data = ds;
@@ -1361,6 +1457,9 @@ function parseJumb(jumb: Uint8Array): JumbNode | null {
   const content = jumb.subarray(8, declaredEnd);
   if (content.length < 8 || String.fromCharCode(content[4], content[5], content[6], content[7]) !== 'jumd') return null;
   const jumdLen = readU32(content, 0);
+  // jumd = header(8) + uuid(16) + toggle(1) at least, and inside the box.
+  // Unchecked, a short length made the body start inside the jumd header.
+  if (jumdLen < 25 || jumdLen > content.length) return null;
   const jumd = content.subarray(8, jumdLen);
   let q = 17; // uuid(16) + toggle(1)
   while (q < jumd.length && jumd[q] !== 0) q++;
@@ -1414,7 +1513,12 @@ export function normalizeJsonBigints(value: unknown): unknown {
   if (value && typeof value === 'object') {
     if (value instanceof Uint8Array) return value;
     const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) out[k] = normalizeJsonBigints(v);
+    // defineProperty, not assignment: a CBOR map key "__proto__" would
+    // otherwise REPLACE the result's prototype, and every field the record
+    // checks then read inherited values the map never carried (audit fix 5).
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      Object.defineProperty(out, k, { value: normalizeJsonBigints(v), enumerable: true, writable: true, configurable: true });
+    }
     return out;
   }
   return value;
@@ -1500,9 +1604,26 @@ export interface C2paManifest {
   certChain: Uint8Array[];
   /** Number of certs in the COSE x5chain (1 = bare self-signed leaf). */
   certChainLength: number;
-  hashData: { exclusions: { start: number; length: number }[]; alg: string; hash: Uint8Array } | null;
-  /** BMFF hard binding, when the manifest rides in an MP4/MOV/M4A. */
-  hashBmff: { exclusions: BmffExclusion[]; alg: string; hash: Uint8Array } | null;
+  /**
+   * The c2pa.hash.data hard binding — parsed ONLY from a box the signed
+   * claim references (audit fix 5). An unreferenced box of the same label
+   * is ignored here, so it can never shadow the signed one.
+   */
+  hashData: { exclusions: { start: number; length: number }[]; alg: string; hash: Uint8Array; label?: string } | null;
+  /**
+   * BMFF hard binding, when the manifest rides in an MP4/MOV/M4A. `label`
+   * is the box it came from ('c2pa.hash.bmff.v2' or '.v3'): the claim must
+   * reference THAT label. Before audit fix 5 an unreferenced v3 box could
+   * stand in for a referenced v2 one (proof: test-audit-verifier.mts F1).
+   */
+  hashBmff: { exclusions: BmffExclusion[]; alg: string; hash: Uint8Array; label?: string } | null;
+  /**
+   * Assertion labels that occur more than once in the assertion store. A
+   * claim reference to such a label is ambiguous (which box does it bind?),
+   * so verifyManifest fails the assertion cross-check on it. Optional so
+   * hand-built manifests in tests stay valid.
+   */
+  duplicateAssertionLabels?: string[];
   telemetry: Record<string, unknown> | null;
   manifestLabel: string;
   /** Assertion label → sha256 of its jumb box content (as the claim references). */
@@ -1867,7 +1988,10 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
   const rawChain = (mapGet(headerMap, 33) ?? mapGet(headerMap, 'x5chain') ??
     mapGet(arr[1], 33) ?? mapGet(arr[1], 'x5chain')) as Uint8Array[] | Uint8Array | undefined;
   const chain = rawChain instanceof Uint8Array ? [rawChain] : rawChain;
-  if (!chain || chain.length === 0) return null;
+  // Every entry must be a byte string. Before audit fix 5 a CBOR integer
+  // here (x5chain: [2000000000]) reached `new Uint8Array(n)` below and the
+  // verifier allocated and hashed n zero bytes from a five-byte input.
+  if (!Array.isArray(chain) || chain.length === 0 || !chain.every((c) => c instanceof Uint8Array)) return null;
   const certDer = chain[0];
 
   // The labels the SIGNED CLAIM references — the ONLY boxes claim-bound.
@@ -1882,7 +2006,11 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
       if (typeof url === 'string') referencedAssertionLabels.push(assertionRefLabel(url));
     }
   }
-  const claimReferences = (label: string): boolean => referencedAssertionLabels.includes(label);
+  // Set lookups, not Array.includes: the claim and the store are both
+  // attacker-sized, and a per-assertion linear scan made parsing quadratic
+  // (audit fix 5: 40,000 assertions took a second, 400,000 minutes).
+  const referencedSet = new Set(referencedAssertionLabels);
+  const claimReferences = (label: string): boolean => referencedSet.has(label);
 
   let hashData: C2paManifest['hashData'] = null;
   let hashBmff: C2paManifest['hashBmff'] = null;
@@ -1890,8 +2018,10 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
   let transcript: TranscriptAssertion | null = null;
   let exif: C2paManifest['exif'] = null;
   let identity: C2paManifest['identity'] = null;
-  const assertionHashes: Record<string, Uint8Array> = {};
-  const customAssertions: C2paManifest['customAssertions'] = {};
+  // No prototype: an assertion labelled "__proto__" would otherwise replace
+  // the map's prototype instead of becoming an entry (audit fix 5).
+  const assertionHashes: Record<string, Uint8Array> = Object.create(null);
+  const customAssertions: C2paManifest['customAssertions'] = Object.create(null); // label-keyed: see assertionHashes
   let actions: C2paManifest['actions'] = null;
   let c2paMetadata: C2paManifest['c2paMetadata'] = null;
   let softBinding: C2paManifest['softBinding'] = null;
@@ -1900,11 +2030,23 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
   let depthmap: C2paManifest['depthmap'] = null;
   let collectionHash: C2paManifest['collectionHash'] = null;
   const thumbnails: C2paManifest['thumbnails'] = [];
-  const resources: C2paManifest['resources'] = {};
+  const resources: C2paManifest['resources'] = Object.create(null); // label-keyed: see assertionHashes
   const ingredients: C2paManifest['ingredients'] = [];
+  const duplicateSet = new Set<string>();
   if (assertionsNode) {
+    const seenLabels = new Set<string>();
+    for (const a of assertionsNode.children) {
+      if (seenLabels.has(a.label)) duplicateSet.add(a.label);
+      seenLabels.add(a.label);
+    }
     for (const a of assertionsNode.children) {
       assertionHashes[a.label] = sha256(a.full.subarray(8));
+      // Hard bindings are read ONLY from boxes the signed claim references,
+      // and never from a label that occurs twice. Anything else was (or may
+      // have been) attached after signing; reading it would let it shadow
+      // the signed binding (audit fix 5, F1).
+      const isHardBinding = a.label === 'c2pa.hash.data' || a.label === 'c2pa.hash.bmff.v2' || a.label === 'c2pa.hash.bmff.v3';
+      if (isHardBinding && (!claimReferences(a.label) || duplicateSet.has(a.label))) continue;
       const embedded = extractEmbeddedData(a.body);
       if (embedded) {
         // SDK-layout binary resource (bfdb+bidb). Registered for hashed-URI
@@ -1937,7 +2079,7 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
           typeof decoded.alg === 'string' &&
           decoded.hash instanceof Uint8Array
         ) {
-          hashData = { exclusions: decoded.exclusions, alg: decoded.alg, hash: decoded.hash };
+          hashData = { exclusions: decoded.exclusions, alg: decoded.alg, hash: decoded.hash, label: a.label };
         }
       } else if ((a.label === 'c2pa.hash.bmff.v2' || a.label === 'c2pa.hash.bmff.v3') && a.body.length >= 8) {
         // v3 (c2pa-rs ≥0.9 / SDK output, spec 2.2) is structurally identical
@@ -1956,9 +2098,9 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
           // 0.21.0: normalize explicit CBOR nulls at the boundary (see
           // normalizeBmffExclusions) — the 0.20.9 field failure class.
           const exclusions = normalizeBmffExclusions(decoded.exclusions);
-          if (exclusions) hashBmff = { exclusions, alg: decoded.alg, hash: decoded.hash };
+          if (exclusions) hashBmff = { exclusions, alg: decoded.alg, hash: decoded.hash, label: a.label };
         }
-      } else if (a.label === 'com.verify.app-attest' && a.body.length >= 8) {
+      } else if (a.label === 'com.verify.app-attest' && a.body.length >= 8 && claimReferences(a.label)) {
         // 0.20.4 (field, every SDK-sealed photo red): c2pa-rs / the
         // c2pa-swift SDK write EVERY assertion — this one included — as a
         // 'cbor' content box (ground-truthed on the sdk-layout fixture:
@@ -1971,7 +2113,7 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
         appAttestAssertion = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           ? (parsed as Record<string, unknown>)
           : a.body.subarray(8, readU32(a.body, 0));
-      } else if (a.label === 'com.verify.transcript' && a.body.length >= 8) {
+      } else if (a.label === 'com.verify.transcript' && a.body.length >= 8 && claimReferences(a.label)) {
         try {
           transcript = parseJsonishAssertion(a.body) as TranscriptAssertion;
         } catch { /* non-fatal */ }
@@ -1997,8 +2139,11 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
             };
           }
         } catch { /* non-fatal */ }
-      } else if (a.label === 'com.verify.telemetry' && a.body.length >= 8) {
+      } else if (a.label === 'com.verify.telemetry' && a.body.length >= 8 && claimReferences(a.label)) {
         // 'json' content box (our writer) or 'cbor' (SDK v2 manifests).
+        // Claim-referenced only (audit fix 5): the record is what the report
+        // shows as byline, place and time, so a box attached after signing
+        // must not supply it.
         const parsed = parseJsonishAssertion(a.body);
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           telemetry = parsed as Record<string, unknown>;
@@ -2269,9 +2414,57 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
     }
     const keys = unprotectedKeys(unprotected);
     const extra = keys.filter((k) => !KNOWN_UNPROTECTED.has(k));
+    // Audit fix 5: the checks above read the DECODED header, and three
+    // shapes hid payload from them in a file that still read INTACT under
+    // "carries only defined entries, and its pad is zero-filled" (proof:
+    // scripts/test-audit-verifier.mts F7). Each is now a finding.
+    // (a) Entries nested inside a defined one: the timestamp container holds
+    //     only tstTokens, each token only val; the PQ entry only alg/fp/sig.
+    const nestedExtra: string[] = [];
+    for (const name of ['sigTst', 'sigTst2']) {
+      const container = mapGet(unprotected, name);
+      if (container === undefined) continue;
+      for (const k of unprotectedKeys(container)) if (k !== 'tstTokens') nestedExtra.push(`${name}.${k}`);
+      const tokens = mapGet(container, 'tstTokens');
+      if (Array.isArray(tokens)) {
+        tokens.forEach((t, i) => { for (const k of unprotectedKeys(t)) if (k !== 'val') nestedExtra.push(`${name}.tstTokens[${i}].${k}`); });
+      }
+    }
+    const pqEntry = mapGet(unprotected, 'verifyPq');
+    if (pqEntry !== undefined) {
+      for (const k of unprotectedKeys(pqEntry)) if (k !== 'alg' && k !== 'fp' && k !== 'sig') nestedExtra.push(`verifyPq.${k}`);
+    }
+    extra.push(...nestedExtra);
     if (extra.length > 0) {
       unprotectedFindings.push(
         `the COSE unprotected header carries ${extra.length} entr${extra.length === 1 ? 'y' : 'ies'} this format does not define (${extra.join(', ')}) — the header is outside the signature, so anyone could have added them`,
+      );
+    }
+    // (b) An x5chain the verifier never reads: the protected header already
+    //     names the chain, so an unprotected copy is bytes nothing checks.
+    if (mapGet(unprotected, 'x5chain') !== undefined && (mapGet(headerMap, 33) ?? mapGet(headerMap, 'x5chain')) !== undefined) {
+      unprotectedFindings.push(
+        'the COSE unprotected header carries a second x5chain besides the signed one in the protected header — it is never read, the signature does not cover it, and anyone could have added it',
+      );
+    }
+    // (c) A repeated entry name: the decoder keeps one copy, so the checks
+    //     above never saw the other (a non-zero pad hidden behind a zero one).
+    const headLen = (o: number): number => {
+      const ai = cose[o] & 0x1f;
+      return ai < 24 || ai === 31 ? 1 : ai === 24 ? 2 : ai === 25 ? 3 : ai === 26 ? 5 : ai === 27 ? 9 : -1;
+    };
+    let at = 0;
+    if (cose[at] >> 5 === 6 && headLen(at) > 0) at += headLen(at); // the COSE_Sign1 tag (18)
+    let repeated: string[] | null = null;
+    if (cose[at] >> 5 === 4 && headLen(at) > 0) {
+      const protEnd = cborItemEnd(cose, at + headLen(at), 0); // skip the protected bstr
+      repeated = protEnd === null ? null : cborRepeatedKeys(cose, protEnd);
+    }
+    if (repeated === null) {
+      unprotectedFindings.push('the COSE unprotected header could not be walked as plain CBOR — what it carries is unchecked');
+    } else if (repeated.length > 0) {
+      unprotectedFindings.push(
+        `the COSE unprotected header repeats ${repeated.length === 1 ? 'an entry name' : `${repeated.length} entry names`} (${repeated.join(', ')}) — a reader keeps only one copy, so the other holds bytes nothing checks; the header is outside the signature, so anyone could have added them`,
       );
     }
   } catch { /* unreadable header — the signature check is the real gate */ }
@@ -2313,7 +2506,7 @@ function parseOneManifest(manifest: JumbNode, manifestCount: number): C2paManife
     }
   }
 
-  return { claim, claimBytes, protectedHeader, signature, certDer, certChain: chain.map((c) => new Uint8Array(c)), certChainLength: chain.length, hashData, hashBmff, telemetry, manifestLabel: manifest.label, assertionHashes, referencedAssertionLabels, timestampTokens, timestampVersion, unprotectedFindings, pq, appAttestAssertion, claimVersion, transcript, exif, identity, customAssertions, actions, c2paMetadata, softBinding, trainingMining, assetType, thumbnails, resources, depthmap, collectionHash, ingredients, claimGenerator, manifestCount };
+  return { claim, claimBytes, protectedHeader, signature, certDer, certChain: chain.map((c) => new Uint8Array(c)), certChainLength: chain.length, hashData, hashBmff, telemetry, manifestLabel: manifest.label, assertionHashes, duplicateAssertionLabels: [...duplicateSet], referencedAssertionLabels, timestampTokens, timestampVersion, unprotectedFindings, pq, appAttestAssertion, claimVersion, transcript, exif, identity, customAssertions, actions, c2paMetadata, softBinding, trainingMining, assetType, thumbnails, resources, depthmap, collectionHash, ingredients, claimGenerator, manifestCount };
 }
 
 /**
@@ -2482,8 +2675,11 @@ export function verifyManifest(
   if (m.pq || block) {
     const keyFingerprintMatches = !!block && pqFingerprint(block.publicKey) === block.fingerprint;
     const signatureValid =
-      !!m.pq && !!block && m.pq.fingerprint === block.fingerprint && pqVerify(block.publicKey, sigStructure, m.pq.signature);
-    pq = { present: !!m.pq, keyCommitted: !!block, keyFingerprintMatches, signatureValid, custody: PQ_CUSTODY };
+      // A block whose fingerprint is not its own key's hash verifies nothing
+      // (as the record layer, sign.ts): the entry's fp would match a label.
+      !!m.pq && !!block && keyFingerprintMatches && m.pq.fingerprint === block.fingerprint && pqVerify(block.publicKey, sigStructure, m.pq.signature);
+    // The custody the signed block commits; PQ_CUSTODY only when no block was committed.
+    pq = { present: !!m.pq, keyCommitted: !!block, keyFingerprintMatches, signatureValid, custody: block?.custody ?? PQ_CUSTODY };
   }
 
   // 2. Asset hash via the hard-binding assertion (hash.data for JPEG/PNG,
@@ -2504,7 +2700,11 @@ export function verifyManifest(
   const bindingRefs = claimAssertionRefs(m.claim);
   const claimReferencesBinding = (label: string): boolean =>
     bindingRefs.some((r) => typeof r?.url === 'string' && assertionRefLabel(r.url) === label);
-  if (m.hashData && m.hashData.alg === 'sha256' && m.hashData.exclusions.length > 0 && claimReferencesBinding('c2pa.hash.data')) {
+  // The binding must come from the very label the claim references: a v3
+  // box cannot stand in for a referenced v2 one (audit fix 5, F1).
+  const bmffLabel = m.hashBmff?.label ?? 'c2pa.hash.bmff.v2';
+  const duplicated = new Set(m.duplicateAssertionLabels ?? []);
+  if (m.hashData && m.hashData.alg === 'sha256' && m.hashData.exclusions.length > 0 && claimReferencesBinding('c2pa.hash.data') && !duplicated.has('c2pa.hash.data')) {
     // All exclusions are honored — foreign manifests (Leica, Adobe) use
     // several; verifying only the first would false-red genuine media.
     const recomputed = sha256ExcludingRanges(fileBytes, m.hashData.exclusions);
@@ -2516,13 +2716,23 @@ export function verifyManifest(
     // hash input is constant (sha256 of nothing) and binds no media.
     const excludedTotal = m.hashData.exclusions.reduce((n, r) => n + Math.max(0, r.length), 0);
     const remainderNonEmpty = excludedTotal < fileBytes.length;
-    // Guard 2: when the manifest's own byte range is known, some exclusion
-    // must fully cover it — the exclusion exists to exempt the credentials.
-    // Unknown range (detached/legacy callers) skips the guard, never fails it.
+    // Guard 2: when the manifest's own byte range is known, one exclusion
+    // must be EXACTLY that range — the exclusion exists to exempt the
+    // credentials and nothing else. Unknown range (detached/legacy callers)
+    // skips the guard, never fails it.
+    //
+    // Audit fix 5 (F2): this used to accept any exclusion that merely
+    // COVERED the manifest. The exclusion is signed but the container inside
+    // it is not, so an attacker shrank the manifest container (an empty
+    // manifest label frees ~50 bytes; the COSE pad frees more) and put a
+    // JPEG APP1/EXIF segment — orientation, a rotated display — or a PNG
+    // chunk in the freed room. Every hashed byte stayed put, so the file
+    // read INTACT. Bytes inside the exclusion that are not the manifest
+    // container are bound by nothing; the binding is void.
     const coversManifest = manifestRange == null
       ? true
       : m.hashData.exclusions.some(
-          (r) => r.start <= manifestRange.start && r.start + r.length >= manifestRange.start + manifestRange.length
+          (r) => r.start === manifestRange.start && r.length === manifestRange.length
         );
     if (recomputed === null || !remainderNonEmpty || !coversManifest) {
       // recomputed null = the exclusion set itself is malformed (overlapping /
@@ -2532,7 +2742,11 @@ export function verifyManifest(
       assetHashMatches = walkMatches;
       if (!walkMatches) assetHashFailure = 'mismatch';
     }
-  } else if (m.hashBmff && m.hashBmff.alg === 'sha256' && m.hashBmff.exclusions.length > 0 && (claimReferencesBinding('c2pa.hash.bmff.v2') || claimReferencesBinding('c2pa.hash.bmff.v3'))) {
+  } else if (
+    m.hashBmff && m.hashBmff.alg === 'sha256' && m.hashBmff.exclusions.length > 0 &&
+    (bmffLabel === 'c2pa.hash.bmff.v2' || bmffLabel === 'c2pa.hash.bmff.v3') &&
+    claimReferencesBinding(bmffLabel) && !duplicated.has(bmffLabel)
+  ) {
     try {
       const recomputed = hashBmffV2(fileBytes, m.hashBmff.exclusions);
       const walkMatches = recomputed.length === m.hashBmff.hash.length && recomputed.every((v, i) => v === m.hashBmff!.hash[i]);
@@ -2545,7 +2759,33 @@ export function verifyManifest(
       const mdatExempted = rootBoxes.some((b) => b.type === 'mdat' && boxExcluded(fileBytes, b, m.hashBmff!.exclusions));
       const manifestBox = manifestRange == null ? null : rootBoxes.find((b) => b.start === manifestRange.start);
       const manifestExempted = manifestBox == null ? true : boxExcluded(fileBytes, manifestBox, m.hashBmff!.exclusions);
-      if (!anyHashed || mdatExempted || !manifestExempted) {
+      // Audit fix 5 (F4): the spec's mandatory exclusions (/ftyp, every
+      // C2PA-uuid box) also exempt boxes that are not the leading ftyp or the
+      // manifest itself — a second ftyp or a second C2PA-uuid box appended
+      // to the file is unhashed content riding inside a file that verifies.
+      // Only the leading ftyp and (when known) the manifest box may be
+      // exempted under those two names (mfra: see F5 below).
+      const strayExemption = rootBoxes.some((b) =>
+        boxExcluded(fileBytes, b, m.hashBmff!.exclusions) && (
+          (b.type === 'ftyp' && b.start !== 0) ||
+          (b.type === 'uuid' && manifestBox != null && b.start !== manifestBox.start &&
+            b.size >= 24 && C2PA_UUID_BYTES.every((v, i) => fileBytes[b.start + 8 + i] === v))
+        ));
+      const ftypCount = rootBoxes.filter((b) => b.type === 'ftyp').length;
+      // Audit fix 5 (F5, found by scripts/fuzz-verifier.mts): the mandatory
+      // /mfra exclusion exempts EVERY root mfra box, so a 16-byte mfra
+      // appended to a genuine file carried arbitrary unhashed bytes and the
+      // file still read INTACT. mfra is the movie-fragment random-access
+      // index: it belongs only in a fragmented file (one with moof boxes),
+      // at most once, and as the last box (ISO 14496-12 §8.8.9–8.8.11).
+      // Anything else under that name is unbound content, so the binding is
+      // void. A genuine fragmented file's single trailing mfra still passes.
+      const exemptMfra = rootBoxes.filter((b) => b.type === 'mfra' && boxExcluded(fileBytes, b, m.hashBmff!.exclusions));
+      const fragmented = rootBoxes.some((b) => b.type === 'moof');
+      const mfraStray = exemptMfra.length > 0 && (
+        !fragmented || exemptMfra.length > 1 || exemptMfra[0] !== rootBoxes[rootBoxes.length - 1]
+      );
+      if (!anyHashed || mdatExempted || !manifestExempted || strayExemption || mfraStray || (manifestRange != null && ftypCount !== 1)) {
         assetHashFailure = 'void-binding';
       } else {
         assetHashMatches = walkMatches;
@@ -2575,8 +2815,14 @@ export function verifyManifest(
   const refs = claimAssertionRefs(m.claim);
   if (refs.length > 0) {
     for (const ref of refs) {
-      if (!ref?.url || !ref.hash) { claimAssertionsMatch = false; continue; }
+      // Typed, not truthy (audit fix 5, found by the fuzzer): a claim whose
+      // url decoded to a number reached url.match and threw out of
+      // verifyManifest — no verdict at all, UNREADABLE in the app.
+      if (typeof ref?.url !== 'string' || !(ref.hash instanceof Uint8Array)) { claimAssertionsMatch = false; continue; }
       const label = assertionRefLabel(ref.url);
+      // A label that occurs twice in the store makes the reference ambiguous
+      // (audit fix 5): which box did the signer hash? Fail closed.
+      if (duplicated.has(label)) { claimAssertionsMatch = false; continue; }
       const actual = m.assertionHashes[label];
       if (!actual || actual.length !== ref.hash.length || !actual.every((v, i) => v === ref.hash![i])) {
         claimAssertionsMatch = false;

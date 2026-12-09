@@ -28,7 +28,7 @@ import {
   TIME_LEDE, PLACE_LEDE, IDENTITY_LEDE,
 } from './Explainers';
 import { ManifestSheet } from './ManifestBrowser';
-import { deriveLabel } from './derive';
+import { deriveLabel, type ReportView, type SealView, type TimeView } from './derive';
 export { deriveStrip } from './derive';
 import { HorizonCard, ShadowCard, type JuxtaInputs } from '../Juxtapose';
 import { MultipleLensCard, type SecondaryFrameRef, type VideoPairFrameRef } from '../forensic/MultipleLensCard';
@@ -148,14 +148,19 @@ export function DetailBody({
   sealedWhenWhere,
   edits,
   actions,
+  report = null,
 }: {
   /** Null for a file another signer sealed: the manifest is then the record. */
   record: AttestationRecord | null;
+  /** The verifier's report. The manifest sheet reads the signing certificate from it. */
+  report?: ReportView | null;
   manifest: C2paManifest | null;
   foreign?: ForeignFacts | null;
-  seal: SealState;
+  /** deriveSeal's view: the seal plus its post-quantum layer. */
+  seal: SealView;
   signerIdentity: SignerIdentityState;
-  time: TimeState;
+  /** deriveTime's view: the time plus a beacon that is only claimed. */
+  time: TimeView;
   place: PlaceState;
   kind: 'photo' | 'video' | 'audio';
   mediaUri: string | null;
@@ -248,6 +253,7 @@ export function DetailBody({
     return isNaN(d.getTime()) ? iso : d.toLocaleString(undefined, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   };
   const h = (n: number | null) => (n ? n.toLocaleString('en-US') : null);
+  const sentence = (s: string | null) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : undefined);
   const humanAction = (action: string) => {
     const leaf = action.replace(/^c2pa\./, '').replace(/_/g, ' ');
     return leaf.charAt(0).toUpperCase() + leaf.slice(1);
@@ -337,6 +343,23 @@ export function DetailBody({
               {seal.alg || seal.keyFingerprint ? (
                 <Fact label="Signed with" value={seal.alg ?? '—'} by={short(seal.keyFingerprint) ? `key · ${short(seal.keyFingerprint)}` : undefined} />
               ) : null}
+              {/* The post-quantum layer, in derive.ts derivePqSeal's words.
+                  Not stated over altered bytes, as on the label row. */}
+              {!altered && seal.pq && seal.pq.state !== 'none' ? (
+                <Fact
+                  label="Post-quantum"
+                  value={
+                    seal.pq.state === 'verified'
+                      ? 'Verifies'
+                      : seal.pq.state === 'tampered'
+                        ? 'Altered after signing'
+                        : seal.pq.state === 'unlisted'
+                          ? 'Not the listed key'
+                          : 'None'
+                  }
+                  by={seal.pq.state === 'classical-only' ? 'Classical signature only' : sentence(seal.pq.detail)}
+                />
+              ) : null}
               {seal.signer ? <Fact label="Vouched for by" value={seal.signer} /> : null}
             </>
           ) : null}
@@ -353,6 +376,17 @@ export function DetailBody({
         <View style={styles.sheetCard}>
           {time.ledger?.beaconHeight ? (
             <Fact label="Bitcoin block before" value={h(time.ledger.beaconHeight) as string} by="Fetched before signing, hash sealed into the file" mono />
+          ) : time.beaconClaim ? (
+            // A beacon nothing has checked is the file's word, stated as such
+            // (derive.ts deriveTime, the Bitcoin beacon check).
+            <Fact
+              label="Bitcoin block before"
+              value={h(time.beaconClaim.height) ?? String(time.beaconClaim.height)}
+              by={time.beaconClaim.state === 'mismatch'
+                ? 'Named in the file, but the sealed hash cannot be that block'
+                : 'Named in the file, not checked on this device'}
+              mono
+            />
           ) : null}
           {time.authority ? (
             <Fact
@@ -367,6 +401,17 @@ export function DetailBody({
               value={time.ledger.anchoredHeight ? (h(time.ledger.anchoredHeight) as string) : 'Awaiting a block'}
               by={time.ledger.anchoredHeight ? 'OpenTimestamps receipt, confirmed' : 'OpenTimestamps receipt, submitted'}
               mono={!!time.ledger.anchoredHeight}
+            />
+          ) : time.anchorClaim ? (
+            // A confirmed receipt whose block this device has not checked is
+            // the receipt's word (derive.ts deriveTime, the Bitcoin anchor check).
+            <Fact
+              label="Bitcoin block after"
+              value={h(time.anchorClaim.height) ?? String(time.anchorClaim.height)}
+              by={time.anchorClaim.state === 'mismatch'
+                ? 'Named in the receipt, but the receipt does not match that block'
+                : 'Named in the receipt, not checked on this device'}
+              mono
             />
           ) : null}
           <Fact label={record ? 'Phone’s clock' : 'Declared creation'} value={time.signedAt} by={time.established ? 'Reported · inside the window' : DEVICE_REPORTED} />
@@ -460,7 +505,7 @@ export function DetailBody({
         </View>
       </ExplainerScreen>
 
-      <ManifestSheet record={record} manifest={manifest} visible={sheet === 'manifest'} onClose={() => setSheet(null)} />
+      <ManifestSheet record={record} manifest={manifest} report={report} visible={sheet === 'manifest'} onClose={() => setSheet(null)} />
     </View>
   );
 }

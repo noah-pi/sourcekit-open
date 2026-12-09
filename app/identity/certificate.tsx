@@ -41,7 +41,10 @@ import {
   setPersonalCredential,
   type PersonalCredential,
 } from '../../src/lib/personalCert';
-import { ensureIdentityAnchors, identityAnchorState, refreshIdentityAnchors, type AnchorListState } from '../../src/lib/identityTrustList';
+import {
+  anchorListDetailLine, anchorListUpdatedMessage, ensureIdentityAnchors, identityAnchorState, refreshIdentityAnchors,
+  type AnchorListState,
+} from '../../src/lib/identityTrustList';
 
 /** The Creator Assertions Working Group, which defines the identity
  *  assertion these certificates are read through. It is where someone who
@@ -142,7 +145,11 @@ export default function CertificateScreen() {
       );
       setCred(c);
       Alert.alert(
-        c.trust.level === 'trusted' ? 'Certificate installed' : 'Certificate installed, not recognized here',
+        c.trust.level === 'trusted'
+          ? 'Certificate installed'
+          : c.trust.level === 'purpose-only'
+            ? 'Certificate installed, issuer not checked here'
+            : 'Certificate installed, not recognized here',
         c.trust.level === 'trusted' ? `Recognized by ${c.trust.recognizedBy}.` : c.trust.reason,
       );
     } catch (e) {
@@ -160,7 +167,7 @@ export default function CertificateScreen() {
       const state = await refreshIdentityAnchors();
       await refreshPersonalTrust();
       await reload();
-      Alert.alert('Lists updated', `${state.list.name}: ${state.count} anchors.`);
+      Alert.alert('Lists updated', anchorListUpdatedMessage(state));
     } catch (e) {
       Alert.alert('Could not update', e instanceof Error ? e.message : 'The list did not answer.');
     } finally {
@@ -322,6 +329,11 @@ export default function CertificateScreen() {
           <Button small tone="secondary" icon="create-outline" label={busy ? 'Working…' : 'Build request'} onPress={() => void makeRequest()} disabled={busy} />
           <Button small tone="ghost" icon="download-outline" label="Import certificate" onPress={() => void importCert()} disabled={busy} />
         </View>
+        {/* The anchor lists that decide Trusted here, with each list's
+            SHA-256 for an out-of-band comparison with the publisher. */}
+        {anchors.map((a) => (
+          <Text key={a.list.id} style={styles.listLine} selectable>{anchorListDetailLine(a)}</Text>
+        ))}
       </Card>
 
       {cred ? (
@@ -329,7 +341,7 @@ export default function CertificateScreen() {
           <View style={styles.headRow}>
             <Text style={styles.rowTitle}>{cred.info.subjectCN ?? cred.info.subjectOrg ?? 'Certificate'}</Text>
             <Chip
-              label={cred.trust.level === 'trusted' ? 'Trusted' : 'Self-asserted'}
+              label={cred.trust.level === 'trusted' ? 'Trusted' : cred.trust.level === 'purpose-only' ? 'Purpose recognized' : 'Self-asserted'}
               tone={cred.trust.level === 'trusted' ? 'good' : 'neutral'}
             />
           </View>
@@ -405,6 +417,7 @@ const buildStyles = () =>
     buttons: { flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap', marginTop: spacing.sm, marginBottom: spacing.sm },
     steps: { gap: spacing.sm },
     link: { color: colors.accent, fontWeight: '600' },
+    listLine: { color: colors.textFaint, fontSize: fontSize.xs, lineHeight: 16, marginTop: spacing.xs },
     rowTitle: { color: colors.text, fontSize: fontSize.md, fontWeight: '600', flex: 1 },
     headRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: spacing.sm },
   });

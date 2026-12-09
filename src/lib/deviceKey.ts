@@ -42,6 +42,7 @@ import { appAttestSupported, clearAttestation, getAttestState } from './appAttes
 import { orgCertChainForKey, type OrgCredential } from './orgCert';
 import { personalCertChainForKey } from './personalCert';
 import { useStore } from '../store/useStore';
+import { deletePqKey } from './pqKeyStore';
 
 const STORE_KEY = 'verify_device_signing_key_v1';
 const CERT_KEY = 'verify_device_cert_v2';
@@ -347,8 +348,13 @@ export async function getDeviceCertChain(): Promise<{ chain: Uint8Array[]; org: 
   return { chain: [self], org: null, orgStale: false };
 }
 
-/** Compromised or sold device? Rotate. Old attestations stay verifiable. */
+/**
+ * Compromised or sold device? Rotate. Old attestations stay verifiable. The
+ * post-quantum key rotates with it: a PQ fingerprint that survived would link
+ * captures from before and after the rotation.
+ */
 export async function regenerateDeviceKey(): Promise<DeviceSigner> {
+  await deletePqKey().catch(() => {});
   const bio = bioPreferred();
   cachedForBio = bio;
   if (bio && enclaveAvailable()) {
@@ -377,6 +383,7 @@ export async function regenerateDeviceKey(): Promise<DeviceSigner> {
 export async function deleteDeviceKey(): Promise<void> {
   cached = null;
   cachedCert = null;
+  await deletePqKey().catch(() => {});
   try {
     enclaveDeleteKey();
     enclaveBioDeleteKey();

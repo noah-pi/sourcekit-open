@@ -211,6 +211,16 @@ function parseSpki(spki: Uint8Array): ParsedCert['keyAlg'] {
     // closed here so a future trust list cannot inherit the hole.
     if (e < 3n || (e & 1n) === 0n) throw new Error(`RSA public exponent ${e} is not acceptable`);
     if (n < (1n << 2047n)) throw new Error('RSA modulus is smaller than 2048 bits');
+    // Upper bounds (audit fix 5): modpow runs before any signature can fail,
+    // and its cost grows with both the exponent's bit length and the
+    // modulus size. A certificate is attacker-supplied bytes (a COSE x5chain,
+    // a CMS certificate set, an App Attest x5c), so a 32768-bit modulus with
+    // a 32767-bit exponent held one verification for 7.5 s and larger ones
+    // for minutes: a file that hangs the verifier. Same limits as OpenSSL
+    // (16384-bit modulus) and Go / Windows CNG (exponent below 2^32); real
+    // keys use 65537 and at most 8192 bits.
+    if (n >= (1n << 16384n)) throw new Error('RSA modulus is larger than 16384 bits');
+    if (e >= (1n << 32n)) throw new Error('RSA public exponent is larger than 32 bits');
     return { kind: 'rsa', n, e };
   }
   throw new Error(`unsupported public key algorithm OID ${algHex}`);
@@ -353,7 +363,12 @@ export function parseCertificate(der: Uint8Array): ParsedCert {
         }
         const valTlv = readTlv(ext.content, valOff);
         if (valTlv.tag !== 0x04) throw new Error('extnValue is not an OCTET STRING');
-        extensions.set(bytesToHex(oidTlv.content), { critical, value: valTlv.content });
+        // RFC 5280 §4.2: an extension appears at most once. A Map keeps the
+        // last copy, so a second basicConstraints or EKU would silently
+        // override the first; refuse the certificate instead.
+        const oidHex = bytesToHex(oidTlv.content);
+        if (extensions.has(oidHex)) throw new Error(`extension ${oidHexToDotted(oidHex)} appears twice`);
+        extensions.set(oidHex, { critical, value: valTlv.content });
       }
     }
   }
@@ -721,11 +736,22 @@ function orderByIssuer(certs: ParsedCert[]): ParsedCert[] | null {
  * signed by (or be) one of them. `atMs` is the validity reference time: pass
  * the verified signing time when one exists, never the verifier's clock, or
  * null to skip validity and report it as not performed.
+ *
+ * The set is reordered by issuer/subject, so the leaf it finds must be the
+ * certificate whose key actually signed: `opts.leafDer` when given (a CMS
+ * signer found by its sid), otherwise chainDer[0] (a COSE x5chain, whose
+ * first entry is the signing certificate by definition). Without this an
+ * attacker's signing cert could sit at the TOP of a reordered chain, under
+ * a fake CA cert that carries a real CA's public key and name: the real,
+ * pinned certificate below it then verifies against that key, every link
+ * holds, and the pinned certificate's mere presence would anchor a
+ * signature its owner never made.
  */
 export function verifyChain(
   chainDer: Uint8Array[],
   pinnedRoots: Uint8Array[] = [],
   atMs: number | null = null,
+  opts: { leafDer?: Uint8Array } = {},
 ): ChainResult {
   let certs: ParsedCert[];
   try {
@@ -748,6 +774,10 @@ export function verifyChain(
       return { linksValid: false, anchored: false, topSubject: null, reason: 'certificate set could not be ordered by issuer/subject', linkCount: certs.length, checked: true };
     }
     certs = ordered;
+  }
+  const expectedLeaf = opts.leafDer ?? chainDer[0];
+  if (!equalBytes(certs[0].der, expectedLeaf)) {
+    return { linksValid: false, anchored: false, topSubject: displayName(certs[certs.length - 1]), reason: 'the signing certificate is not the end of the chain presented with it', linkCount: certs.length, checked: true };
   }
 
   for (let i = 0; i < certs.length; i++) {

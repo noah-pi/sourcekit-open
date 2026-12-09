@@ -52,6 +52,14 @@ jobs:
         # non-zero if any suite does.
         run: node tests/run-all.mjs
 
+      - name: Install app dependencies (crypto audit suites)
+        run: npm ci --legacy-peer-deps --no-audit --no-fund --ignore-scripts
+
+      - name: Crypto audit suites
+        # scripts/test-audit-*.mts run against the app tree directly (React
+        # Native modules stubbed inside each suite), plus a short seeded fuzz.
+        run: npm run test:audit && npm run fuzz:smoke
+
   app-typecheck:
     runs-on: ubuntu-latest
     steps:
@@ -163,7 +171,7 @@ jobs:
           echo "Xcodes on this image:"; ls -d /Applications/Xcode*.app
           xcodebuild -version
           xcodebuild -project ios/Pods/Pods.xcodeproj -list || true
-          for T in ExhibitCamera CaptureKit C2paIos SecureEnclave AudioCapture WifiInfo; do
+          for T in ExhibitCamera CaptureKit C2paIos SecureEnclave AudioCapture WifiInfo VaultFiles; do
             echo "::group::$T"
             xcodebuild build \
               -project ios/Pods/Pods.xcodeproj \
